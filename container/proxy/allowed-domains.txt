@@ -1,0 +1,28 @@
+# プロキシが中継を許可するドメイン。1行に1つ。
+# コメントは行頭の # だけが使える(ドメインの後ろには書けない)。
+# 変更は proxy イメージの再ビルドで反映される。
+# 先頭に . を付けるとサブドメインも含む。ここでは付けず、書いた名前だけを許可する。
+
+# Claude Code のモデルAPI
+api.anthropic.com
+# サブスクリプション認証(OAuth)
+claude.ai
+# OAuth の認可とトークン更新
+platform.claude.com
+# Codex のモデルAPI(ChatGPT ログイン時)
+chatgpt.com
+# Codex のログインとトークン更新
+auth.openai.com
+# Codex のモデルAPI(APIキー利用時)
+api.openai.com
+# GitHub(git の HTTPS 通信と gh)
+github.com
+api.github.com
+# 調査で参照するドキュメント(WebFetch)。.claude/settings.local.json の許可と揃える
+code.claude.com
+developers.openai.com
+learn.chatgpt.com
+docs.aws.amazon.com
+aws.amazon.com
+www.danieldemmel.me
+frameworks.securityalliance.org
