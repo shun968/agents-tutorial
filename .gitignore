@@ -1,0 +1,9 @@
+# Claude Code の個人用設定
+.claude/settings.local.json
+
+# 秘匿情報
+.env
+.env.*
+!.env.example
+.credentials*
+secrets/
