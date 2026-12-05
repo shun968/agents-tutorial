@@ -7,3 +7,6 @@
 !.env.example
 .credentials*
 secrets/
+
+# Python のキャッシュ
+__pycache__/
