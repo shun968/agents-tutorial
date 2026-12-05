@@ -1,0 +1,93 @@
+# エージェント用コンテナを、外部へ出られない内部ネットワークに置き、
+# プロキシ用コンテナだけを出口にする構成。選定の根拠は docs/agent-security-boundaries/details/egress-proxy.md。
+#
+# VS Code の Dev Containers からは開かない(ホストの認証情報への経路が追加されるため)。
+#   起動:   docker compose -f container/compose.yaml up -d --build
+#   入る:   docker compose -f container/compose.yaml exec agent bash
+#   確認:   docker compose -f container/compose.yaml exec agent \
+#             bash container/verify.sh
+#   止める: docker compose -f container/compose.yaml down
+
+name: agents-tutorial-egress
+
+services:
+  agent:
+    build:
+      context: agent
+    user: vscode
+    working_dir: /workspaces/agents-tutorial
+    command: sleep infinity
+    init: true
+    # 内部ネットワークだけにつなぐ。外への経路がなく、出口は proxy だけになる。
+    # 通信の規則をコンテナ内で操作しないため、NET_ADMIN / NET_RAW は付けない
+    networks:
+      - agent-net
+    depends_on:
+      - proxy
+    environment:
+      # プロキシに従うかはプロセス次第だが、従わないプロセスは外へ届かないだけになる
+      HTTP_PROXY: http://proxy:3128
+      HTTPS_PROXY: http://proxy:3128
+      http_proxy: http://proxy:3128
+      https_proxy: http://proxy:3128
+      NO_PROXY: localhost,127.0.0.1
+      no_proxy: localhost,127.0.0.1
+      # ~/.claude.json(初回設定やプロジェクトごとの状態)も volume の中に置き、
+      # コンテナを作り直しても残す
+      CLAUDE_CONFIG_DIR: /home/vscode/.claude
+      # 更新とテレメトリの通信を止め、許可ドメインを増やさない
+      DISABLE_AUTOUPDATER: "1"
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1"
+    # コンテナ内でサンドボックス(bubblewrap)を起動するための指定。
+    # seccomp / apparmor: 外すと bubblewrap が名前空間を作れず、Claude Code と Codex の
+    #   サンドボックスがどちらも起動しない
+    # systempaths: Claude Code のサンドボックスが /proc を新しくマウントするのに必要
+    #   (/proc の一部が隠されたままだと拒否される)
+    # no-new-privileges: 上の3つで防御の段が減るぶん、setuid のバイナリ(sudo や su)から
+    #   root を取る道を塞ぐ
+    security_opt:
+      - seccomp=unconfined
+      - apparmor=unconfined
+      - systempaths=unconfined
+      - no-new-privileges:true
+    volumes:
+      - ..:/workspaces/agents-tutorial
+      # 境界を決めるファイルの原本(許可ドメイン、管理設定、この compose.yaml)は、
+      # コンテナの中から書き換えられないようにする。変更はホスト側で行う
+      - .:/workspaces/agents-tutorial/container:ro
+      # git のフックはホストで git を実行したときにホスト側で動くため、
+      # コンテナの中から置けないようにする
+      - ../.git/hooks:/workspaces/agents-tutorial/.git/hooks:ro
+      # git の設定も同じ理由で書き換えられないようにする(core.hooksPath などで
+      # ホスト側で動くコマンドを指定できるため)。remote や user の設定はホスト側で行う。
+      # ホスト側で設定を変えたら、コンテナを作り直して反映する
+      - ../.git/config:/workspaces/agents-tutorial/.git/config:ro
+      # 認証情報はコンテナ専用のものを volume に保持する。ホストの ~/.claude などは持ち込まない
+      - claude:/home/vscode/.claude
+      - codex:/home/vscode/.codex
+      - gh:/home/vscode/.config/gh
+
+  proxy:
+    build:
+      context: proxy
+    # 内部ネットワークと、外へ出られるネットワークの両方につなぐ。
+    # ポートはホストへ公開しない
+    networks:
+      - agent-net
+      - egress
+    restart: unless-stopped
+
+networks:
+  agent-net:
+    # 外部への経路を持たないネットワーク
+    internal: true
+  egress: {}
+
+volumes:
+  # 名前を固定し、コンテナを作り直してもログイン状態を残す
+  claude:
+    name: agents-tutorial-claude
+  codex:
+    name: agents-tutorial-codex
+  gh:
+    name: agents-tutorial-gh
