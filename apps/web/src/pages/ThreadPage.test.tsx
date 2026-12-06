@@ -217,3 +217,61 @@ it('全体と自分の両方で止まっているときは、全体の案内だ�
   fireEvent.change(screen.getByLabelText('検証の指示'), { target: { value: '確認して' } });
   expect((screen.getByRole('button', { name: '送信' }) as HTMLButtonElement).disabled).toBe(true);
 });
+
+it('読み直しが手前で制限されている間は、間隔を延ばし、成功したら元に戻す', async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  const blocked = () => new ApiError(403, 'edge_blocked', 'アクセスが集中しているか、一時的に制限されています。しばらく待ってから、もう一度お試しください。');
+  const r1 = run('r1', 'running', '一つ目');
+  const getThread = vi.fn<Api['getThread']>().mockResolvedValueOnce(detail([r1])).mockRejectedValue(blocked());
+  mount({ getThread });
+  await screen.findByText('実行中');
+  expect(getThread).toHaveBeenCalledTimes(1);
+
+  // 3 秒後に 1 回目。制限されたので、次は 6 秒後、その次は 12 秒後
+  await vi.advanceTimersByTimeAsync(3000);
+  expect(getThread).toHaveBeenCalledTimes(2);
+  await vi.advanceTimersByTimeAsync(3000);
+  expect(getThread).toHaveBeenCalledTimes(2);
+  await vi.advanceTimersByTimeAsync(3000);
+  expect(getThread).toHaveBeenCalledTimes(3);
+  await vi.advanceTimersByTimeAsync(11_000);
+  expect(getThread).toHaveBeenCalledTimes(3);
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(getThread).toHaveBeenCalledTimes(4);
+
+  // 定期的な読み直しの失敗では、表示を変えない
+  expect(screen.queryByRole('alert')).toBeNull();
+  expect(screen.getByText('実行中')).toBeTruthy();
+
+  // 24 秒後、その次は上限の 30 秒後
+  await vi.advanceTimersByTimeAsync(24_000);
+  expect(getThread).toHaveBeenCalledTimes(5);
+  await vi.advanceTimersByTimeAsync(29_000);
+  expect(getThread).toHaveBeenCalledTimes(5);
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(getThread).toHaveBeenCalledTimes(6);
+
+  // 成功したら、3 秒ごとに戻る
+  getThread.mockResolvedValue(detail([r1]));
+  await vi.advanceTimersByTimeAsync(30_000);
+  expect(getThread).toHaveBeenCalledTimes(7);
+  await vi.advanceTimersByTimeAsync(3000);
+  expect(getThread).toHaveBeenCalledTimes(8);
+  await vi.advanceTimersByTimeAsync(3000);
+  expect(getThread).toHaveBeenCalledTimes(9);
+});
+
+it('手前で制限されたときに操作した場合は、権限ではなく、制限の文を出す', async () => {
+  const getThread = vi.fn<Api['getThread']>().mockResolvedValue(detail([]));
+  mount({
+    getThread,
+    createRun: vi.fn(async () => {
+      throw new ApiError(403, 'edge_blocked', 'アクセスが集中しているか、一時的に制限されています。しばらく待ってから、もう一度お試しください。');
+    }),
+  });
+  await screen.findByText(/まだ指示はありません/);
+  sendInstruction('確認して');
+  const alert = await screen.findByRole('alert');
+  expect(alert.textContent).toContain('一時的に制限されています');
+  expect(alert.textContent).not.toContain('権限');
+});

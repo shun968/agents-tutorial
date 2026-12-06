@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import { api } from '../api';
-import { ApiError, describeError, NetworkError } from '../api/errors';
+import { ApiError, describeError, isEdgeBlocked, NetworkError } from '../api/errors';
 import type { FileItem, Me, Run, RunStatus, ThreadDetail } from '../api/types';
 import { formatBytes, formatDateTime } from '../format';
 import {
@@ -10,7 +10,9 @@ import {
   MAX_FILES_PER_THREAD,
   MAX_INSTRUCTION_LENGTH,
   MAX_RUNS_PER_THREAD,
+  nextPollDelay,
   POLL_INTERVAL_MS,
+  type PollOutcome,
   validateFile,
 } from '../limits';
 import { Link, navigate } from '../router';
@@ -45,18 +47,20 @@ export function ThreadPage(props: { threadId: string; me: Me; onUsageChanged: ()
 
   // quiet = true は、定期的な再読み込みなど。一時的な失敗では、表示を変えない
   const load = useCallback(
-    async (quiet = false, skipIfBusy = false) => {
-      if (skipIfBusy && inFlight.current !== 0) return;
+    async (quiet = false, skipIfBusy = false): Promise<PollOutcome> => {
+      if (skipIfBusy && inFlight.current !== 0) return 'other';
       const mine = ++seq.current;
       inFlight.current = mine;
       try {
         const d = await api().getThread(threadId);
         // 後から始めた読み込みがあれば、古い応答で上書きしない
-        if (!alive.current || mine !== seq.current) return;
+        if (!alive.current || mine !== seq.current) return 'other';
         setDetail(d);
         setLoadError('');
+        return 'ok';
       } catch (e) {
-        if (!alive.current || mine !== seq.current) return;
+        const outcome: PollOutcome = isEdgeBlocked(e) ? 'blocked' : 'other';
+        if (!alive.current || mine !== seq.current) return outcome;
         const gone = e instanceof ApiError && e.status === 404;
         if (gone) setDetail(null);
         if (gone || !hasDetail.current) {
@@ -65,6 +69,7 @@ export function ThreadPage(props: { threadId: string; me: Me; onUsageChanged: ()
           // 表示中の内容は残し、古いかもしれないことを見える場所に出す
           setError(`最新の状態を読み込めませんでした。${describeError(e)}`);
         }
+        return outcome;
       } finally {
         // 古い読み込みが、新しい読み込みの印を消さないようにする
         if (inFlight.current === mine) inFlight.current = 0;
@@ -81,12 +86,25 @@ export function ThreadPage(props: { threadId: string; me: Me; onUsageChanged: ()
     };
   }, [load]);
 
-  // 実行待ちか実行中のものがある間だけ、3 秒ごとに読み直す
+  // 実行待ちか実行中のものがある間だけ、3 秒ごとに読み直す。
+  // 手前(CloudFront と WAF)で制限されている間は、間隔を延ばして、制限を長引かせない
   const polling = detail?.runs.some(isActive) ?? false;
   useEffect(() => {
     if (!polling) return;
-    const timer = window.setInterval(() => void load(true, true), POLL_INTERVAL_MS);
-    return () => window.clearInterval(timer);
+    let stopped = false;
+    let delay = POLL_INTERVAL_MS;
+    let timer = 0;
+    const tick = async () => {
+      const outcome = await load(true, true);
+      if (stopped) return;
+      delay = nextPollDelay(delay, outcome);
+      timer = window.setTimeout(() => void tick(), delay);
+    };
+    timer = window.setTimeout(() => void tick(), delay);
+    return () => {
+      stopped = true;
+      window.clearTimeout(timer);
+    };
   }, [polling, load]);
 
   if (!detail) {

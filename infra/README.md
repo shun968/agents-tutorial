@@ -74,7 +74,7 @@ aws cloudfront create-invalidation --distribution-id "$(terraform output -raw we
 - CloudFront から Lambda の関数 URL への、署名つきの呼び出し(`aws_lambda_permission` の2つの許可で足りるか)
 - `Authorization` 以外のヘッダー(`X-Id-Token`、`x-amz-content-sha256`)が、関数 URL まで届くか
 - 独自ドメインのない配信が、定額プランに入れるか。入れたあとで、関数 URL のオリジンと CloudFront の関数が使えるか
-- WAF の流量の制限(既定は、同じ IP アドレスから 5 分間に API が 600 回、全体が 2,000 回)が、ふつうの利用を妨げないか
+- WAF の流量の制限(既定は、同じ IP アドレスから 5 分間に API が 900 回、全体が 2,000 回。API は、すべての送信元の合計で 3,000 回)が、ふつうの利用を妨げないか
 
 ## 要件と違えているところ
 

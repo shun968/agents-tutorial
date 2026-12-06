@@ -4,6 +4,8 @@
 # CloudFront の定額プラン(無料のプランあり)に入ると、WAF の費用はプランに含まれる。
 # 定額プランは Terraform で設定できないので、apply のあとに、コンソールで配信に設定する(README を参照)。
 # 無料のプランで使えるルールは 5 つまで。
+#
+# 要求のサンプルは記録しない。ヘッダーに利用者のトークンが入るためである。
 
 resource "aws_wafv2_web_acl" "web" {
   provider = aws.us_east_1
@@ -41,7 +43,7 @@ resource "aws_wafv2_web_acl" "web" {
 
             text_transformation {
               priority = 0
-              type     = "NONE"
+              type     = "URL_DECODE"
             }
           }
         }
@@ -51,7 +53,48 @@ resource "aws_wafv2_web_acl" "web" {
     visibility_config {
       cloudwatch_metrics_enabled = true
       metric_name                = "${var.name}-rate-api"
-      sampled_requests_enabled   = true
+      sampled_requests_enabled   = false
+    }
+  }
+
+  # API への要求の、送信元をまたいだ合計。多数の IP アドレスからの要求で、Lambda を動かし続けられないようにする。
+  # 上限に達している間は、ふつうの利用者の API の呼び出しも断られる
+  rule {
+    name     = "rate-api-total"
+    priority = 3
+
+    action {
+      block {}
+    }
+
+    statement {
+      rate_based_statement {
+        limit                 = var.waf_rate_limit.api_total
+        evaluation_window_sec = 300
+        aggregate_key_type    = "CONSTANT"
+
+        scope_down_statement {
+          byte_match_statement {
+            search_string         = "/api/"
+            positional_constraint = "STARTS_WITH"
+
+            field_to_match {
+              uri_path {}
+            }
+
+            text_transformation {
+              priority = 0
+              type     = "URL_DECODE"
+            }
+          }
+        }
+      }
+    }
+
+    visibility_config {
+      cloudwatch_metrics_enabled = true
+      metric_name                = "${var.name}-rate-api-total"
+      sampled_requests_enabled   = false
     }
   }
 
@@ -75,13 +118,13 @@ resource "aws_wafv2_web_acl" "web" {
     visibility_config {
       cloudwatch_metrics_enabled = true
       metric_name                = "${var.name}-rate-all"
-      sampled_requests_enabled   = true
+      sampled_requests_enabled   = false
     }
   }
 
   visibility_config {
     cloudwatch_metrics_enabled = true
     metric_name                = "${var.name}-web"
-    sampled_requests_enabled   = true
+    sampled_requests_enabled   = false
   }
 }

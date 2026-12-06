@@ -44,6 +44,9 @@ resource "aws_lambda_function" "api" {
   memory_size   = 512
   timeout       = 15
 
+  # 大量の要求が届いても、ワーカーとツールの分の同時実行数を残す
+  reserved_concurrent_executions = var.api_reserved_concurrency
+
   filename         = coalesce(var.api_zip, data.archive_file.placeholder_node.output_path)
   source_code_hash = var.api_zip != null ? filebase64sha256(var.api_zip) : data.archive_file.placeholder_node.output_base64sha256
 

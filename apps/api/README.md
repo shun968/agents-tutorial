@@ -39,6 +39,7 @@ Terraform の変数 `api_zip` に、`dist/lambda.zip` のパスを渡す。
 - **ID トークンは `X-Id-Token` ヘッダーで受ける**(`Bearer` は付けない)。`Authorization` ヘッダーは見ない(CloudFront が、関数 URL への署名で上書きする)。イベントの `requestContext.authorizer` も見ない
 - **すべての経路で、最初にトークンを検証する。** 署名(ユーザープールの JWKS)、発行元(`https://cognito-idp.<AWS_REGION>.amazonaws.com/<USER_POOL_ID>`)、対象(アプリクライアントの ID)、種類(`token_use` が `id`)、期限。ない、正しくない、期限切れは、どれも 401 `{"error":"unauthorized"}` で、理由は返さない。トークンは記録しない。JWKS は、実行環境が続く間、使い回す
 - **アプリクライアントの ID は、Parameter Store から読む。** 環境変数 `USER_POOL_CLIENT_ID_PARAM` が、パラメーター(String)の名前を持つ(Terraform の依存の循環を避けるため、ID そのものは環境変数にできない)。最初の呼び出しで読み、読めたら実行環境が続く間は使い回す。読めなかった場合は覚えず、次の呼び出しでもう一度読む。読めない間と、`USER_POOL_ID` か `USER_POOL_CLIENT_ID_PARAM` がない間は、すべての呼び出しを 401 にして、エラーを記録する(Lambda の起動は止めない)
+- すべての応答(成功、エラー、401、404)に `Cache-Control: no-store` を付ける。CloudFront にも、ブラウザーにも保存させない
 - 本文のハッシュ(`x-amz-content-sha256`)は、画面が付け、CloudFront と関数 URL が確かめる。この Lambda は見ない
 
 - 招待されていない利用者(許可されたグループに入っていない)は、DSQL に触る前に 403 `not_invited` で断る

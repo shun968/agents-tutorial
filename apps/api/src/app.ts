@@ -101,10 +101,16 @@ export function createApp(deps: Deps) {
   const limits = config.limits;
   const now = deps.now ?? (() => new Date());
   // 関数 URL には、/api を含む経路が届く
-  const app = new Hono<Env>().basePath('/api');
+  const root = new Hono<Env>();
+  // すべての応答(成功、エラー、401、404。/api の外も含む)を、CloudFront にもブラウザーにも保存させない
+  root.use('*', async (c, next) => {
+    await next();
+    c.header('Cache-Control', 'no-store');
+  });
+  const app = root.basePath('/api');
   const pendingExpiry = () => new Date(now().getTime() - PENDING_EXPIRY_MINUTES * 60_000);
 
-  app.onError((err, c) => {
+  root.onError((err, c) => {
     if (err instanceof HttpError) {
       return c.json({ error: err.code, message: err.message }, err.status);
     }
@@ -112,7 +118,7 @@ export function createApp(deps: Deps) {
     return c.json({ error: 'internal', message: 'サーバーでエラーが起きました。' }, 500);
   });
 
-  app.notFound((c) => c.json({ error: 'not_found', message: '見つかりません。' }, 404));
+  root.notFound((c) => c.json({ error: 'not_found', message: '見つかりません。' }, 404));
 
   // すべての経路で、最初に ID トークンを検証する。
   // Authorization ヘッダーは使わない(CloudFront が、関数 URL への署名で上書きする)。
@@ -535,5 +541,5 @@ export function createApp(deps: Deps) {
     return c.body(null, 204);
   });
 
-  return app;
+  return root;
 }
