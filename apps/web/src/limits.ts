@@ -1,4 +1,4 @@
-import type { FileContentType } from './api/types';
+import type { FileContentType, Me } from './api/types';
 
 // 画面の側でも先に確かめるための値。正はサーバーの設定(LIMIT_*)で、ここは同じ値を写したもの
 export const MAX_FILE_BYTES = 10 * 1024 * 1024;
@@ -7,6 +7,21 @@ export const MAX_RUNS_PER_THREAD = 10;
 export const MAX_TITLE_LENGTH = 100;
 export const MAX_INSTRUCTION_LENGTH = 4000;
 export const POLL_INTERVAL_MS = 3000;
+
+// 費用の上限で、新しい指示が止まっているか。'global' は全体、'user' はこの利用者だけ。
+// 項目がない応答は、止まっていない扱いにする。両方なら、全体のほうだけを伝える
+export type CostStop = 'global' | 'user';
+
+export function costStop(me: Pick<Me, 'usage'>): CostStop | null {
+  if (me.usage.monthlyCostStopped === true) return 'global';
+  if (me.usage.userCostStopped === true) return 'user';
+  return null;
+}
+
+// 送信が断られたときのコードが、費用の上限によるものか
+export function isCostStopCode(code: string): boolean {
+  return code === 'limit_monthly_cost' || code === 'limit_user_monthly_cost';
+}
 
 // ブラウザーが種類を付けないことがあるので、拡張子でも判定する
 export function detectContentType(file: { name: string; type: string }): FileContentType | null {

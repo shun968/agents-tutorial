@@ -82,6 +82,14 @@ resource "aws_lambda_function" "api" {
       FILES_BUCKET   = aws_s3_bucket.files.bucket
       QUEUE_URL      = aws_sqs_queue.runs.url
       MEMORY_ID      = aws_bedrockagentcore_memory.main.id
+
+      # 月の推定費用がこの額に達したら、新しい指示を断る
+      LIMIT_MONTHLY_COST_USD    = tostring(var.monthly_cost_stop_usd)
+      LIMIT_USER_COST_SHARE     = tostring(var.user_cost_share)
+      PRICE_INPUT_PER_MTOK_USD  = tostring(var.cost_estimate.input_per_mtok)
+      PRICE_OUTPUT_PER_MTOK_USD = tostring(var.cost_estimate.output_per_mtok)
+      COST_PER_RUN_OVERHEAD_USD = tostring(var.cost_estimate.per_run_overhead)
+      COST_RESERVE_PER_RUN_USD  = tostring(var.cost_estimate.reserve_per_run)
     })
   }
 

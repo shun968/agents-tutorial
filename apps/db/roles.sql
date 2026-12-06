@@ -46,8 +46,8 @@ GRANT SELECT, DELETE ON app.files TO worker;
 -- 実行の状態と結果を書く
 GRANT SELECT, UPDATE, DELETE ON app.runs TO worker;
 
--- 62 日を過ぎた行を消す
-GRANT SELECT, DELETE ON app.usage_runs TO worker;
+-- UPDATE は、実行が終わったときのトークン数の記録。DELETE は、62 日を過ぎた行の掃除
+GRANT SELECT, UPDATE, DELETE ON app.usage_runs TO worker;
 
 -- 古い月の行を消す
 GRANT SELECT, DELETE ON app.locks TO worker;

@@ -127,3 +127,54 @@ it('/callback の処理に失敗し、ログインもしていなければ、理
   await renderApp('1');
   expect((await screen.findByRole('alert')).textContent).toContain('ログインできませんでした');
 });
+
+it('費用の上限で止まっている間は、案内を出し、送信だけを止める', async () => {
+  await renderApp('cost_stopped');
+  fireEvent.click(await screen.findByRole('button', { name: 'Google でログイン' }));
+
+  // 一覧: 案内が出る。スレッドの作成と削除は使える
+  expect(await screen.findByText('契約書の確認')).toBeTruthy();
+  expect(screen.getByRole('status', { name: '費用の上限' }).textContent).toContain('今月の費用の上限に達したため');
+  expect((screen.getByLabelText('新しいスレッドの名前') as HTMLInputElement).disabled).toBe(false);
+  expect((screen.getByRole('button', { name: '「契約書の確認」を削除' }) as HTMLButtonElement).disabled).toBe(false);
+
+  // スレッドの中: 結果は見られる。送信は、文字を入れても押せない
+  fireEvent.click(screen.getByText('契約書の確認'));
+  expect(await screen.findByText(/ページ数: 12/)).toBeTruthy();
+  expect(screen.getByRole('status', { name: '費用の上限' })).toBeTruthy();
+  fireEvent.change(screen.getByLabelText('検証の指示'), { target: { value: '確認して' } });
+  expect((screen.getByRole('button', { name: '送信' }) as HTMLButtonElement).disabled).toBe(true);
+  expect(screen.getByText(/今月の費用の上限に達したため、送信できません/)).toBeTruthy();
+
+  // ファイル、共有、削除は使える
+  expect((screen.getByRole('button', { name: 'contract.pdf' }) as HTMLButtonElement).disabled).toBe(false);
+  expect((screen.getByLabelText(/ファイルを追加/) as HTMLInputElement).disabled).toBe(false);
+  expect((screen.getByRole('button', { name: /^共有/ }) as HTMLButtonElement).disabled).toBe(false);
+  expect((screen.getByRole('button', { name: '削除' }) as HTMLButtonElement).disabled).toBe(false);
+});
+
+it('止まっていないときは、案内を出さない', async () => {
+  await renderApp('1');
+  fireEvent.click(await screen.findByRole('button', { name: 'Google でログイン' }));
+  expect(await screen.findByText('契約書の確認')).toBeTruthy();
+  expect(screen.queryByRole('status', { name: '費用の上限' })).toBeNull();
+});
+
+it('自分の費用の上限で止まっている間も、案内を出し、送信だけを止める', async () => {
+  await renderApp('user_cost_stopped');
+  fireEvent.click(await screen.findByRole('button', { name: 'Google でログイン' }));
+
+  expect(await screen.findByText('契約書の確認')).toBeTruthy();
+  expect(screen.getByRole('status', { name: '費用の上限' }).textContent).toBe('今月、あなたが使える費用の上限に達しました。来月になると再開します。');
+  expect((screen.getByLabelText('新しいスレッドの名前') as HTMLInputElement).disabled).toBe(false);
+
+  fireEvent.click(screen.getByText('契約書の確認'));
+  expect(await screen.findByText(/ページ数: 12/)).toBeTruthy();
+  expect(screen.getByRole('status', { name: '費用の上限' }).textContent).toContain('あなたが使える費用');
+  fireEvent.change(screen.getByLabelText('検証の指示'), { target: { value: '確認して' } });
+  expect((screen.getByRole('button', { name: '送信' }) as HTMLButtonElement).disabled).toBe(true);
+  expect(screen.getByText(/あなたが使える費用の上限に達したため、送信できません/)).toBeTruthy();
+  expect((screen.getByLabelText(/ファイルを追加/) as HTMLInputElement).disabled).toBe(false);
+  expect((screen.getByRole('button', { name: /^共有/ }) as HTMLButtonElement).disabled).toBe(false);
+  expect((screen.getByRole('button', { name: '削除' }) as HTMLButtonElement).disabled).toBe(false);
+});

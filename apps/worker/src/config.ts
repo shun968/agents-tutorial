@@ -8,6 +8,8 @@ export interface Config {
   memoryId: string;
   region: string;
   threadRetentionDays: number;
+  // エージェントが報告するトークン数として、受け付ける最大(入力、出力のそれぞれ)
+  maxReportedTokens: number;
 }
 
 export function loadConfig(env: Record<string, string | undefined>): Config {
@@ -30,5 +32,15 @@ export function loadConfig(env: Record<string, string | undefined>): Config {
     memoryId: need('MEMORY_ID'),
     region: need('AWS_REGION'),
     threadRetentionDays: positiveInt('LIMIT_THREAD_RETENTION_DAYS'),
+    maxReportedTokens: maxReportedTokens(env.LIMIT_TOTAL_TOKENS_PER_RUN),
   };
+}
+
+const DEFAULT_TOTAL_TOKENS_PER_RUN = 600_000;
+
+// エージェントは、1回の実行で使うトークン数を LIMIT_TOTAL_TOKENS_PER_RUN で抑えている。
+// 報告された値は、その 2 倍までを信じる。環境変数がないか正しくなければ、既定の 600,000 を使う
+export function maxReportedTokens(totalTokensPerRun: string | undefined): number {
+  const value = Number(totalTokensPerRun);
+  return 2 * (Number.isSafeInteger(value) && value > 0 ? value : DEFAULT_TOTAL_TOKENS_PER_RUN);
 }
