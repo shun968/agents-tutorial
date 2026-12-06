@@ -1,0 +1,16 @@
+[project]
+name = "file-checker-tools"
+version = "0.1.0"
+description = "ファイルの基本情報と PDF のテキスト抽出(AgentCore Gateway のターゲットになる Lambda)"
+requires-python = ">=3.13"
+dependencies = [
+    "pypdf>=6",
+]
+
+[dependency-groups]
+# boto3 は Lambda のランタイムに入っているので、ZIP には入れない
+dev = ["pytest>=8", "boto3>=1.44"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
