@@ -1,7 +1,7 @@
 // Lambda の入口。SQS のイベント(指示の実行)と、日次の呼び出し({"task":"cleanup"})を見分ける
 import { BedrockAgentCoreClient } from '@aws-sdk/client-bedrock-agentcore';
-import { S3Client } from '@aws-sdk/client-s3';
-import { invokeAgent } from './agent';
+import { HeadObjectCommand, S3Client } from '@aws-sdk/client-s3';
+import { invokeAgent, stopSession } from './agent';
 import { cleanup } from './cleanup';
 import { loadConfig } from './config';
 import { connectDsql, createDb } from './db';
@@ -20,6 +20,17 @@ const runtime = new BedrockAgentCoreClient({
   requestHandler: { requestTimeout: timeoutMs + 10_000 },
 });
 
+async function headFile(key: string): Promise<{ size: number; etag: string } | null> {
+  try {
+    const head = await s3.send(new HeadObjectCommand({ Bucket: config.filesBucket, Key: key }));
+    return { size: head.ContentLength ?? 0, etag: head.ETag ?? '' };
+  } catch (err) {
+    const e = err as { name?: string; $metadata?: { httpStatusCode?: number } };
+    if (e.name === 'NotFound' || e.$metadata?.httpStatusCode === 404) return null;
+    throw err;
+  }
+}
+
 interface WorkerEvent {
   task?: string;
   Records?: { body: string }[];
@@ -29,8 +40,14 @@ export const handler = async (event: WorkerEvent, context?: { getRemainingTimeIn
   if (event?.task === 'cleanup') {
     const result = await cleanup({
       db,
-      deleteThread: (threadId) =>
-        deleteThread({ db, s3, agentcore, bucket: config.filesBucket, memoryId: config.memoryId }, threadId),
+      deleteThread: (threadId, idleBefore) =>
+        deleteThread(
+          { db, s3, agentcore, bucket: config.filesBucket, memoryId: config.memoryId },
+          threadId,
+          idleBefore,
+        ),
+      s3,
+      bucket: config.filesBucket,
       retentionDays: config.threadRetentionDays,
       remainingMs: () => context?.getRemainingTimeInMillis?.() ?? Infinity,
     });
@@ -52,6 +69,8 @@ export const handler = async (event: WorkerEvent, context?: { getRemainingTimeIn
         {
           db,
           invoke: (request) => invokeAgent(runtime, config.agentRuntimeArn, request, timeoutMs),
+          stopSession: (runId) => stopSession(agentcore, config.agentRuntimeArn, runId),
+          headFile,
           deleteMemory: (threadId) => deleteMemorySession(agentcore, config.memoryId, threadId),
         },
         message ?? {},

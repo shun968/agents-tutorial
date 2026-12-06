@@ -1,5 +1,5 @@
 // AgentCore Runtime のエージェントを呼ぶ
-import { InvokeAgentRuntimeCommand } from '@aws-sdk/client-bedrock-agentcore';
+import { InvokeAgentRuntimeCommand, StopRuntimeSessionCommand } from '@aws-sdk/client-bedrock-agentcore';
 import type { Sender } from './thread-deletion';
 
 // エージェントに渡す内容(apps/agent との取り決め)
@@ -68,8 +68,9 @@ export async function invokeAgent(
     const res = await client.send(
       new InvokeAgentRuntimeCommand({
         agentRuntimeArn,
-        // 同じスレッドの実行は、同じセッションに送る(UUID は 36 文字。33 文字以上が必要)
-        runtimeSessionId: request.thread_id,
+        // 実行ごとに、別のセッションにする(UUID は 36 文字。33 文字以上が必要)。
+        // スレッドの中のやりとりは、セッションではなく、AgentCore Memory が持つ
+        runtimeSessionId: request.run_id,
         contentType: 'application/json',
         accept: 'application/json',
         payload: new TextEncoder().encode(JSON.stringify(request)),
@@ -85,6 +86,22 @@ export async function invokeAgent(
   });
   try {
     return await Promise.race([call, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+const STOP_TIMEOUT_MS = 5_000;
+
+// 実行のセッションを止める。エージェントが動き続けて、課金が続かないようにする。
+// 失敗は投げる(呼び出し側が、記録して無視する)。応答を長くは待たない
+export async function stopSession(client: Sender, agentRuntimeArn: string, runId: string): Promise<void> {
+  const abort = new AbortController();
+  const timer = setTimeout(() => abort.abort(), STOP_TIMEOUT_MS);
+  try {
+    await client.send(new StopRuntimeSessionCommand({ agentRuntimeArn, runtimeSessionId: runId }), {
+      abortSignal: abort.signal,
+    });
   } finally {
     clearTimeout(timer);
   }

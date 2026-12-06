@@ -23,8 +23,8 @@ export interface Upload {
 export interface Aws {
   presignUpload(key: string, contentType: string): Promise<Upload>;
   presignDownload(key: string, fileName: string): Promise<string>;
-  // オブジェクトの大きさ。なければ null
-  objectSize(key: string): Promise<number | null>;
+  // オブジェクトの大きさと ETag。なければ null
+  objectInfo(key: string): Promise<{ size: number; etag: string } | null>;
   deleteObject(key: string): Promise<void>;
   enqueueRun(runId: string, threadId: string): Promise<void>;
   listGroupUsers(group: string): Promise<Member[]>;
@@ -68,10 +68,10 @@ export function createAws(config: Config, s3: S3Client): Aws {
       );
     },
 
-    async objectSize(key) {
+    async objectInfo(key) {
       try {
         const head = await s3.send(new HeadObjectCommand({ Bucket: bucket, Key: key }));
-        return head.ContentLength ?? 0;
+        return { size: head.ContentLength ?? 0, etag: head.ETag ?? '' };
       } catch (err) {
         const e = err as { name?: string; $metadata?: { httpStatusCode?: number } };
         if (e.name === 'NotFound' || e.$metadata?.httpStatusCode === 404) return null;

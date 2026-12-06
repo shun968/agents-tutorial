@@ -24,11 +24,14 @@ GRANT SELECT, INSERT, DELETE ON app.thread_members TO api;
 -- UPDATE は、アップロードの完了(status、size_bytes)
 GRANT SELECT, INSERT, UPDATE, DELETE ON app.files TO api;
 
--- UPDATE は、キューに入れられなかった実行を failed にするときだけ
+-- UPDATE は、キューに入れられなかった実行と、止まったままの実行を failed にするときだけ
 GRANT SELECT, INSERT, UPDATE, DELETE ON app.runs TO api;
 
 -- 利用量は、数えることと足すことだけ。消せない
 GRANT SELECT, INSERT ON app.usage_runs TO api;
+
+-- 上限の判定の前に書き込む行
+GRANT SELECT, INSERT, UPDATE ON app.locks TO api;
 
 -- ---- worker: 実行と、日次の掃除 ----
 
@@ -45,3 +48,6 @@ GRANT SELECT, UPDATE, DELETE ON app.runs TO worker;
 
 -- 62 日を過ぎた行を消す
 GRANT SELECT, DELETE ON app.usage_runs TO worker;
+
+-- 古い月の行を消す
+GRANT SELECT, DELETE ON app.locks TO worker;

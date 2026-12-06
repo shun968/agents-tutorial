@@ -3,6 +3,7 @@ import {
   decideRole,
   getThreadAccess,
   identityFromClaims,
+  isIdToken,
   isInvited,
   parseGroups,
 } from '../src/auth';
@@ -23,6 +24,14 @@ describe('parseGroups', () => {
   it('括弧のない文字列を読む', () => {
     expect(parseGroups('members')).toEqual(['members']);
     expect(parseGroups('members other')).toEqual(['members', 'other']);
+  });
+  it('数字だけのグループ名を落とさない', () => {
+    expect(parseGroups('[123]')).toEqual(['123']);
+    expect(parseGroups('[2026 members]')).toEqual(['2026', 'members']);
+    expect(parseGroups('[1, 2]')).toEqual(['1', '2']);
+    expect(parseGroups('123')).toEqual(['123']);
+    expect(parseGroups([123, 'members'])).toEqual(['123', 'members']);
+    expect(parseGroups('[true]')).toEqual(['true']);
   });
   it('ない場合と空の場合は、グループなし', () => {
     expect(parseGroups(undefined)).toEqual([]);
@@ -45,6 +54,15 @@ describe('identityFromClaims', () => {
   it('sub がなければ null', () => {
     expect(identityFromClaims({ email: 'a@example.com' })).toBeNull();
     expect(identityFromClaims(undefined)).toBeNull();
+  });
+});
+
+describe('isIdToken', () => {
+  it('token_use が id のときだけ true', () => {
+    expect(isIdToken({ sub: 's1', token_use: 'id' })).toBe(true);
+    expect(isIdToken({ sub: 's1', token_use: 'access' })).toBe(false);
+    expect(isIdToken({ sub: 's1' })).toBe(false);
+    expect(isIdToken(undefined)).toBe(false);
   });
 });
 
