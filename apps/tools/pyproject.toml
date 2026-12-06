@@ -4,7 +4,8 @@ version = "0.1.0"
 description = "ファイルの基本情報と PDF のテキスト抽出(AgentCore Gateway のターゲットになる Lambda)"
 requires-python = ">=3.13"
 dependencies = [
-    "pypdf>=6",
+    # crypto は、AES で暗号化された PDF を開くために要る(cryptography)
+    "pypdf[crypto]>=6",
 ]
 
 [dependency-groups]

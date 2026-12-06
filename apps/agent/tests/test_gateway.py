@@ -69,3 +69,38 @@ def test_rejects_non_https_url():
         GatewayClient("http://example.com/mcp", "ap-northeast-1", lambda: None, "v")
     with pytest.raises(GatewayError):
         GatewayClient("file:///etc/passwd", "ap-northeast-1", lambda: None, "v")
+
+
+def test_long_json_result_is_truncated_structurally():
+    from checker.gateway import fit_result
+
+    pages = [{"page": n, "text": "あ" * 5000} for n in range(1, 11)]
+    # Gateway が日本語を \\uXXXX の形で返しても、戻してから測る
+    escaped = json.dumps({"page_count": 10, "pages": pages})
+    assert len(escaped) > 120_000
+    restored = json.loads(fit_result(escaped, 120_000))
+    assert restored["pages"] == pages and "truncated" not in restored
+
+    fitted = fit_result(escaped, 20_000)
+    assert len(fitted) <= 20_000
+    data = json.loads(fitted)  # JSON のまま
+    assert data["truncated"] is True and data["page_count"] == 10
+    assert len(data["pages"]) == 10 and all(len(p["text"]) < 5000 for p in data["pages"])
+
+
+def test_long_non_json_result_gets_notice():
+    from checker.gateway import TRUNCATION_NOTICE, fit_result
+
+    fitted = fit_result("x" * 500, 200)
+    assert len(fitted) == 200 and fitted.endswith(TRUNCATION_NOTICE)
+    assert fit_result("short", 200) == "short"
+
+
+def test_call_tool_applies_truncation(monkeypatch):
+    from checker import gateway
+
+    monkeypatch.setattr(gateway, "MAX_RESULT_CHARS", 300)
+    text = json.dumps({"pages": [{"page": 1, "text": "y" * 5000}]})
+    client, _ = make(body=rpc({"content": [{"type": "text", "text": text}]}))
+    data = json.loads(client.call_tool("x", {}))
+    assert data["truncated"] is True

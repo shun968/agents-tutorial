@@ -12,6 +12,7 @@ import struct
 import boto3
 from botocore.exceptions import ClientError
 from pypdf import PdfReader
+from pypdf.errors import DependencyError
 
 # 小文字の正規形だけを通す。この 2 つからキーを組み立てる
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
@@ -27,6 +28,10 @@ _s3 = None
 
 class ToolError(Exception):
     """呼び出し側に、そのまま文面を返してよいエラー。"""
+
+
+class EncryptedPdfError(ToolError):
+    """暗号化されていて、中身を開けない PDF。PDF ではある。"""
 
 
 def _s3_client():
@@ -88,33 +93,38 @@ def _detect(data: bytes) -> str:
     raise ToolError("PDF でも PNG でもない")
 
 
-def _open_pdf(data: bytes) -> tuple[PdfReader, bool]:
-    """PDF を開く。暗号化されていて、空のパスワードで開けなければ、ページは読めない。"""
+def _open_pdf(data: bytes) -> PdfReader:
+    """PDF を開く。暗号化されていて、空のパスワードで開けなければ EncryptedPdfError。"""
     try:
         reader = PdfReader(io.BytesIO(data), strict=False)
-        encrypted = bool(reader.is_encrypted)
-        if encrypted:
-            try:
-                if not reader.decrypt(""):
-                    return reader, True
-            except Exception:  # noqa: BLE001 (復号に必要なライブラリがない場合を含む)
-                return reader, True
-        return reader, encrypted
+        if reader.is_encrypted and not reader.decrypt(""):
+            raise EncryptedPdfError("PDF が暗号化されていて、パスワードなしでは読めない")
+        return reader
     except ToolError:
         raise
+    except DependencyError:
+        # 復号に必要なライブラリがない。壊れた PDF とは区別する
+        raise EncryptedPdfError("PDF が暗号化されていて、読めない") from None
     except Exception:  # noqa: BLE001
         raise ToolError("PDF として読めない") from None
 
 
 def _pdf_info(data: bytes) -> dict:
-    reader, encrypted = _open_pdf(data)
-    info: dict = {"type": "pdf", "size_bytes": len(data), "encrypted": encrypted, "page_count": None, "metadata": {}}
+    info: dict = {"type": "pdf", "size_bytes": len(data), "encrypted": False, "page_count": None, "metadata": {}}
+    try:
+        reader = _open_pdf(data)
+    except EncryptedPdfError as e:
+        # 開けなくても、暗号化された PDF であることは基本情報として返す
+        info["encrypted"] = True
+        info["note"] = str(e)
+        return info
+    info["encrypted"] = bool(reader.is_encrypted)
     try:
         info["page_count"] = len(reader.pages)
         info["pdf_version"] = reader.pdf_header.removeprefix("%PDF-")
         for key, value in (reader.metadata or {}).items():
             info["metadata"][str(key).lstrip("/")[:50]] = str(value)[:MAX_METADATA_VALUE_CHARS]
-    except Exception:  # noqa: BLE001 (暗号化などで読めない項目は、空のまま返す)
+    except Exception:  # noqa: BLE001 (読めない項目は、空のまま返す)
         pass
     return info
 
@@ -153,11 +163,11 @@ def extract_pdf_text(event: dict) -> dict:
     data = _read_file(event)
     if _detect(data) != "pdf":
         raise ToolError("このファイルは PDF ではない")
-    reader, _ = _open_pdf(data)
+    reader = _open_pdf(data)
     try:
         page_count = len(reader.pages)
     except Exception:  # noqa: BLE001
-        raise ToolError("PDF のページを読めない(暗号化されている可能性がある)") from None
+        raise ToolError("PDF のページを読めない") from None
 
     limit = _max_pdf_pages()
     if page_count > limit:
