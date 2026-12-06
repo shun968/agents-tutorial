@@ -132,15 +132,20 @@ variable "run_timeout_seconds" {
   default     = 300
 }
 
-variable "api_throttle" {
-  description = "API 全体の流量の上限(1秒あたりの回数と、瞬間的な上限)"
+variable "waf_rate_limit" {
+  description = "同じ IP アドレスから、5分間に受け付ける要求の数。超えた分は、WAF が断る"
   type = object({
-    rate  = number
-    burst = number
+    api = number # /api/ 以下
+    all = number # 画面のファイルを含む全体
   })
   default = {
-    rate  = 5
-    burst = 10
+    api = 600
+    all = 2000
+  }
+
+  validation {
+    condition     = var.waf_rate_limit.api >= 10 && var.waf_rate_limit.all >= 10
+    error_message = "WAF の下限は 10。"
   }
 }
 

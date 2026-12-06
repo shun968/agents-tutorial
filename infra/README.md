@@ -12,7 +12,8 @@
 |---|---|
 | `web.tf` | 画面のバケットと CloudFront、画面が読む `config.json` |
 | `auth.tf` | Cognito のユーザープール、Google との連携、グループ |
-| `api.tf` | API Gateway(HTTP API、JWT の検証、流量の制限)と Lambda(Hono) |
+| `api.tf` | Lambda(Hono)と、その関数 URL。CloudFront からの要求だけを受け付ける |
+| `waf.tf` | CloudFront に付ける WAF(IP アドレスごとの流量の制限) |
 | `queue.tf` | SQS(順序つき)、ワーカーの Lambda、日次の掃除 |
 | `storage.tf` | 添付ファイルのバケット、エージェントの成果物のバケット |
 | `database.tf` | Aurora DSQL のクラスター |
@@ -46,7 +47,8 @@ terraform apply
 1. `terraform output` の `google_redirect_uri` と `google_javascript_origin` を、Google の OAuth クライアントに登録する
 2. 予算の通知の確認メールが届いたら、承認する
 3. DSQL に admin で接続し、テーブルとロールを作る。Lambda のロールとの対応付けは [`database.tf`](database.tf) の先頭にある
-4. 招待する人に一度ログインしてもらい、Cognito のコンソールで、その人をグループ(既定は `members`)に入れる
+4. **CloudFront の配信を、定額プランの無料のプランに入れる。** CloudFront のコンソールで配信を開き、料金プランを選ぶ。Terraform では設定できない。入れないままだと、WAF の固定費(Web ACL が月 5 ドル、ルールが1つ月 1 ドル)と、要求の数に応じた CloudFront の料金がかかる。入れなかった場合は、理由を確かめ、WAF を外すかどうかを決める
+5. 招待する人に一度ログインしてもらい、Cognito のコンソールで、その人をグループ(既定は `members`)に入れる
 
 ## アプリの成果物
 
@@ -69,6 +71,10 @@ aws cloudfront create-invalidation --distribution-id "$(terraform output -raw we
 - S3 の ZIP から作る Runtime が、標準ライブラリだけの仮のコードで起動するか
 - モデルの ID(`jp.anthropic.claude-haiku-5-5`)の正確な表記。版の接尾辞が付く場合は、変数 `model_id` で渡す
 - 順序つきのキューと Lambda の組み合わせでの挙動
+- CloudFront から Lambda の関数 URL への、署名つきの呼び出し(`aws_lambda_permission` の2つの許可で足りるか)
+- `Authorization` 以外のヘッダー(`X-Id-Token`、`x-amz-content-sha256`)が、関数 URL まで届くか
+- 独自ドメインのない配信が、定額プランに入れるか。入れたあとで、関数 URL のオリジンと CloudFront の関数が使えるか
+- WAF の流量の制限(既定は、同じ IP アドレスから 5 分間に API が 600 回、全体が 2,000 回)が、ふつうの利用を妨げないか
 
 ## 要件と違えているところ
 
