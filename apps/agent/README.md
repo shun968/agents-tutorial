@@ -36,13 +36,18 @@ uv run pytest      # テスト(AWS は呼ばない)
 | `LIMIT_TOOL_CALLS` | 15 | ツールの呼び出しの合計(3 種類を合わせて数える)。超えた呼び出しは断る |
 | `LIMIT_CODE_RUNS` | 5 | `run_python` だけの回数 |
 | `LIMIT_MODEL_TURNS` | 20 | モデルの呼び出しの回数(Strands の `limits={"turns": N}`)。達すると `{"error"}` を返す |
+| `LIMIT_TOTAL_TOKENS` | 600000 | 入力と出力のトークンの合計(Strands の `limits={"total_tokens": M}`)。ターンの前に確かめるので、最後の 1 回分は超えうる。達すると `{"error"}` を返す |
+
+回数とトークンの上限は、画像なしでのやり直しを含めた実行全体にかかる(前の試みで使った分を引く)。
+同じファイルと同じページの範囲の `extract_pdf_text` は、1回の実行で 1 度だけ返す。
+Code Interpreter のセッションの寿命は、締め切りの残り + 30 秒にする。
 
 実行の間で、プロセスの中に状態は持たない。過去のやりとりは Memory だけから読む。
 
 ## 添付ファイルの渡し方
 
 - PNG は、3.5 MB 以下で縦横 8000 px 以下なら、画像としてモデルにも渡す(Converse の上限は 3.75 MB)。合計は 12 MB まで。
-- 渡す前に、PNG として復号できるかを確かめる(チャンクの長さと CRC、IEND、IDAT の zlib の展開)。壊れた PNG は渡さず、一覧の `image_note` でモデルに伝える。
+- 渡す前に、PNG として復号できるかを確かめる(チャンクの長さと CRC、IEND、IDAT の zlib の展開)。壊れた PNG は渡さず、一覧の `image_note` でモデルに伝える。正しいが大きすぎる PNG(縦横 8000 px 超など)は、「壊れている」ではなく「大きすぎる」と伝える。
 - 画像を付けた要求が Bedrock の ValidationException で断られたら、画像を付けずに 1 回だけやり直す。
 - PDF は、モデルに直接は渡さない。Claude Haiku 5.5 が Converse の `document` を受け付けるかを、公式ページで確認できなかったため。ツールで読む。
 - Code Interpreter には、最初の `run_python` のときに `writeFiles` で `<file_id>.pdf` / `<file_id>.png` として置く。

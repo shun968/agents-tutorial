@@ -20,6 +20,10 @@ class Deadline:
     def expired(self) -> bool:
         return self._clock() >= self._end
 
+    def remaining(self) -> float:
+        """残りの秒数。過ぎていれば 0。"""
+        return max(0.0, self._end - self._clock())
+
 
 class ToolBudget:
     """1回の実行で、ツールを呼べる回数。どのツールも、同じ数え方で 1 回と数える。"""
@@ -46,10 +50,12 @@ class ToolBudget:
 
 
 class DeadlineHook(HookProvider):
-    """締め切りを過ぎていたら、次のモデルの呼び出しの前に実行を止める。"""
+    """締め切りを過ぎていたら、次のモデルの呼び出しの前に実行を止める。モデルを呼んだ回数も数える。"""
 
     def __init__(self, deadline: Deadline):
         self._deadline = deadline
+        # やり直しをまたいで、実行全体で数える
+        self.turns = 0
 
     def register_hooks(self, registry: HookRegistry, **kwargs) -> None:
         registry.add_callback(BeforeModelCallEvent, self._check)
@@ -57,3 +63,4 @@ class DeadlineHook(HookProvider):
     def _check(self, event: BeforeModelCallEvent) -> None:
         if self._deadline.expired():
             raise RunTimeout("deadline exceeded")
+        self.turns += 1

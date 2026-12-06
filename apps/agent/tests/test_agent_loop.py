@@ -154,7 +154,7 @@ def test_deadline_hook_stops_before_the_next_model_call(request_obj):
         model=model,
         tools=build_tools(FileToolbox(request_obj, gateway, "file-tools", deadline), Runner()),
         callback_handler=None,
-        hooks=[DeadlineHook(deadline)],
+        hooks=[hook := DeadlineHook(deadline)],
     )
     # Strands は、フックの例外を EventLoopException に包む(service.run_agent が RunTimeout に直す)
     with pytest.raises(Exception) as raised:
@@ -162,3 +162,21 @@ def test_deadline_hook_stops_before_the_next_model_call(request_obj):
     assert isinstance(raised.value, RunTimeout) or isinstance(raised.value.__cause__, RunTimeout)
     # 2 回目のツールのあと(12 秒)で、3 回目のモデルの呼び出しの前に止まる
     assert len(model.requests) == 2 and len(gateway.calls) == 2
+    # フックは、モデルを呼んだ回数も数える(やり直しのときに、上限から引く)
+    assert hook.turns == 2
+
+
+def test_total_token_limit_stops_a_looping_model(request_obj):
+    from checker.service import _tokens_used
+
+    gateway, model = FakeGateway(), LoopingModel()
+    agent = Agent(
+        model=model,
+        tools=build_tools(FileToolbox(request_obj, gateway, "file-tools"), Runner()),
+        callback_handler=None,
+    )
+    # 1 回のモデルの呼び出しで 2 トークン使う
+    result = agent("go", limits={"turns": 50, "total_tokens": 6})
+    assert result.stop_reason == "limit_total_tokens"
+    assert len(model.requests) == 3
+    assert _tokens_used(agent) == 6

@@ -35,6 +35,12 @@ class RunLimitReached(RuntimeError):
     """モデルの呼び出しの回数が上限に達した。"""
 
 
+def _tokens_used(agent) -> int:
+    """この Agent が使ったトークン(入力と出力の合計)。失敗した呼び出しのあとでも読める。"""
+    usage = getattr(getattr(agent, "event_loop_metrics", None), "accumulated_usage", None) or {}
+    return int(usage.get("totalTokens") or 0)
+
+
 def _is_validation_error(error: BaseException | None) -> bool:
     """Bedrock が入力を受け付けなかったか(ValidationException)。原因の連なりもたどる。"""
     for _ in range(5):
@@ -80,7 +86,18 @@ def run_agent(
     )
     tools = build_tools(FileToolbox(request, gateway, settings.gateway_target, deadline, budget), runner)
 
+    hook = DeadlineHook(deadline)
+    spent = {"tokens": 0}
+
     def ask(content: list[dict]):
+        # 上限は、やり直しを含めた実行全体にかける。前の試みで使った分を引く
+        limits = {
+            "turns": settings.model_turns_limit - hook.turns,
+            "total_tokens": settings.total_tokens_limit - spent["tokens"],
+        }
+        for name, value in limits.items():
+            if value <= 0:
+                raise RunLimitReached(f"limit_{name}")
         agent = agent_factory(
             model=BedrockModel(boto_session=session, model_id=settings.model_id, max_tokens=MAX_OUTPUT_TOKENS),
             system_prompt=SYSTEM_PROMPT,
@@ -88,10 +105,13 @@ def run_agent(
             messages=list(history),
             tools=tools,
             callback_handler=None,
-            hooks=[DeadlineHook(deadline)],
+            hooks=[hook],
         )
-        # モデルの呼び出しの回数にも上限を置く。達すると、例外ではなく stop_reason で分かる
-        result = agent(content, limits={"turns": settings.model_turns_limit})
+        try:
+            # 達すると、例外ではなく stop_reason で分かる
+            result = agent(content, limits=limits)
+        finally:
+            spent["tokens"] += _tokens_used(agent)
         if str(getattr(result, "stop_reason", "")).startswith("limit_"):
             raise RunLimitReached(result.stop_reason)
         return result
@@ -102,6 +122,8 @@ def run_agent(
             result = ask(content)
         except Exception as e:  # noqa: BLE001
             # 締め切りのフックの例外は、Strands が別の例外に包んで出す。締め切り後の失敗は、時間切れとして扱う
+            if isinstance(e, RunLimitReached):
+                raise
             if deadline.expired():
                 raise RunTimeout("deadline exceeded") from e
             has_images = any("image" in block for block in content)
@@ -133,8 +155,10 @@ def handle(payload: object) -> dict:
         return {"error": f"入力が不正です: {e}"}
     try:
         return {"result": run_agent(request, load_settings())}
-    except RunLimitReached:
-        logger.warning("run reached the model turn limit")
+    except RunLimitReached as e:
+        logger.warning("run stopped by a limit: %s", e)
+        if "total_tokens" in str(e):
+            return {"error": "トークンの使用量が 1 回の実行の上限に達したため、途中で止めました"}
         return {"error": "処理の回数が上限に達したため、途中で止めました"}
     except RunTimeout:
         logger.warning("run timed out")

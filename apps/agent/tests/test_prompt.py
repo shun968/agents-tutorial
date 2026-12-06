@@ -48,15 +48,15 @@ def test_corrupt_png_is_rejected():
         "bad crc": good[:33] + chunk(b"IDAT", zlib.compress(b"\x00" * 52), crc=1) + chunk(b"IEND", b""),
         "no IDAT": good[:33] + chunk(b"IEND", b""),
         "zero width": make_png(width=0),
-        "too wide": make_png(width=8001, height=1, idat=zlib.compress(b"\x00")),
     }
     for name, data in cases.items():
-        assert not prompt.png_is_decodable(data), name
+        assert prompt.png_check(data) == "broken", name
 
 
 def test_inflated_size_is_bounded(monkeypatch):
     monkeypatch.setattr(prompt, "MAX_INFLATED_BYTES", 1000)
-    assert not prompt.png_is_decodable(make_png(idat=zlib.compress(b"\x00" * 5_000_000)))
+    # 展開の上限に当たったものは、壊れているのではなく、大きすぎる
+    assert prompt.png_check(make_png(idat=zlib.compress(b"\x00" * 5_000_000))) == "too_large"
 
 
 def listing_of(content):
@@ -109,3 +109,19 @@ def test_load_failure_and_oversize_are_noted(request_obj):
 
     png = [i for i in listing_of(prompt.build_user_content(request_obj, lambda f, limit: None)) if i["file_id"] == PNG][0]
     assert png["image_attached"] is False and "大きすぎる" in png["image_note"]
+
+
+def test_well_formed_oversize_png_is_too_large_not_broken(request_obj):
+    tall = make_png(width=12, height=9000)  # 正しい PNG だが、縦が 8000 px を超える
+    assert prompt.png_size(tall) == (12, 9000)
+    assert prompt.png_check(tall) == "too_large"
+
+    content = prompt.build_user_content(request_obj, lambda f, limit: tall)
+    assert not any("image" in block for block in content)
+    png = [item for item in listing_of(content) if item["file_id"] == PNG][0]
+    assert png["image_attached"] is False
+    assert png["image_note"] == prompt.NOTE_TOO_LARGE and "復号" not in png["image_note"]
+
+
+def test_oversize_png_with_broken_body_is_broken():
+    assert prompt.png_check(make_png(width=12, height=9000, idat=b"junk")) == "broken"
