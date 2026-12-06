@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { ApiError, AuthRequiredError, describeError, errorFromBody, messageFor } from './errors';
+import { ApiError, AuthRequiredError, describeError, errorFromBody, messageFor, NetworkError, toNetworkError } from './errors';
 import { buildUploadForm, createHttpApi } from './http';
 
 const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
@@ -41,9 +41,19 @@ describe('エラーの文', () => {
     expect(errorFromBody(503, null).message).toContain('サーバー');
   });
 
-  it('通信の失敗も、日本語の文にする', () => {
-    expect(describeError(new TypeError('Failed to fetch'))).toContain('通信');
+  it('fetch の失敗と時間切れだけを、通信の失敗にする', () => {
+    expect(toNetworkError(new TypeError('Failed to fetch'))).toBeInstanceOf(NetworkError);
+    expect(describeError(toNetworkError(new DOMException('t', 'TimeoutError')))).toContain('応答がありません');
+    const other = new RangeError('x');
+    expect(toNetworkError(other)).toBe(other);
+    expect(describeError(new NetworkError())).toContain('通信');
     expect(describeError(new ApiError(429, 'limit_files', 'm'))).toBe('m');
+  });
+
+  it('画面の側の TypeError は、通信の失敗と言わない', () => {
+    const msg = describeError(new TypeError("Cannot read properties of undefined (reading 'map')"));
+    expect(msg).not.toContain('通信');
+    expect(msg).not.toContain('Cannot read');
   });
 });
 
@@ -93,6 +103,34 @@ describe('API の呼び出し', () => {
     const { api, deps } = setup([json(401, {}), json(401, {})]);
     await expect(api.getMe()).rejects.toBeInstanceOf(AuthRequiredError);
     expect(deps.onSignedOut).toHaveBeenCalledOnce();
+  });
+
+  it('つながらないときは NetworkError、時間切れも NetworkError にする', async () => {
+    const down = setup([]);
+    down.deps.fetch = vi.fn(async () => {
+      throw new TypeError('Failed to fetch');
+    }) as unknown as typeof fetch;
+    const api1 = createHttpApi({ apiUrl: 'https://api.example' }, down.deps);
+    await expect(api1.getMe()).rejects.toBeInstanceOf(NetworkError);
+
+    // 呼び出しに、打ち切りのための signal を渡している
+    const { api, calls } = setup([json(200, { threads: [] })]);
+    await api.listThreads();
+    expect(calls[0]!.init.signal).toBeInstanceOf(AbortSignal);
+
+    const hung = setup([]);
+    hung.deps.fetch = vi.fn(async () => {
+      throw new DOMException('The operation timed out.', 'TimeoutError');
+    }) as unknown as typeof fetch;
+    const api2 = createHttpApi({ apiUrl: 'https://api.example' }, hung.deps);
+    await expect(api2.getThread('t1')).rejects.toMatchObject({ name: 'NetworkError', message: expect.stringContaining('応答がありません') });
+  });
+
+  it('成功なのに本文を読めない応答は、通信の失敗ではなく、応答の不備にする', async () => {
+    const { api } = setup([new Response('<html>oops</html>', { status: 200 })]);
+    const err = await api.getMe().catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ApiError);
+    expect((err as ApiError).code).toBe('bad_response');
   });
 
   it('S3 への送信は、fields のあと、最後に file を置き、Authorization を付けない', async () => {

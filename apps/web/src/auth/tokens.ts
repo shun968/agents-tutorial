@@ -1,5 +1,7 @@
 // トークンの期限の計算。ここは保存先に触れない(テストしやすくするため)。
 
+import { AppError } from '../api/errors';
+
 export type Tokens = {
   idToken: string;
   refreshToken: string | null;
@@ -41,7 +43,7 @@ export function needsRefresh(expiresAt: number, now: number, marginMs = REFRESH_
 // 更新のときは refresh_token が返らないので、前のものを引き継ぐ
 export function tokensFromResponse(body: unknown, now: number, previousRefreshToken: string | null = null): Tokens {
   const b = (typeof body === 'object' && body !== null ? body : {}) as Record<string, unknown>;
-  if (typeof b.id_token !== 'string' || b.id_token === '') throw new Error('ID トークンを受け取れませんでした。');
+  if (typeof b.id_token !== 'string' || b.id_token === '') throw new AppError('ID トークンを受け取れませんでした。');
   return {
     idToken: b.id_token,
     refreshToken: typeof b.refresh_token === 'string' && b.refresh_token !== '' ? b.refresh_token : previousRefreshToken,

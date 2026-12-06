@@ -1,3 +1,4 @@
+import { AppError } from './api/errors';
 import { MOCK } from './env';
 
 // 起動時に /config.json から読む設定。Terraform が S3 に置く。秘密の値は入っていない
@@ -14,12 +15,12 @@ export type AppConfig = {
 const KEYS = ['region', 'apiUrl', 'cognitoDomain', 'userPoolId', 'clientId', 'redirectUri', 'logoutUri'] as const;
 
 export function parseConfig(raw: unknown): AppConfig {
-  if (typeof raw !== 'object' || raw === null) throw new Error('config.json の形が正しくありません。');
+  if (typeof raw !== 'object' || raw === null) throw new AppError('config.json の形が正しくありません。');
   const r = raw as Record<string, unknown>;
   const out = {} as Record<(typeof KEYS)[number], string>;
   for (const k of KEYS) {
     const v = r[k];
-    if (typeof v !== 'string' || v === '') throw new Error(`config.json に ${k} がありません。`);
+    if (typeof v !== 'string' || v === '') throw new AppError(`config.json に ${k} がありません。`);
     out[k] = v;
   }
   out.apiUrl = out.apiUrl.replace(/\/+$/, '');
@@ -42,10 +43,10 @@ export async function loadConfig(): Promise<AppConfig> {
   let raw: unknown;
   try {
     const res = await fetch('/config.json', { cache: 'no-store' });
-    if (!res.ok) throw new Error(String(res.status));
+    if (!res.ok) throw new AppError(String(res.status));
     raw = await res.json();
   } catch {
-    throw new Error('設定(/config.json)を読み込めませんでした。');
+    throw new AppError('設定(/config.json)を読み込めませんでした。');
   }
   const config = parseConfig(raw);
   if (import.meta.env.DEV) {

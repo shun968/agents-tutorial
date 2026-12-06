@@ -12,12 +12,37 @@ export class ApiError extends Error {
   }
 }
 
+// 利用者にそのまま見せてよい、日本語の文を持つエラー(設定の読み込み、ログインの途中の失敗など)
+export class AppError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'AppError';
+  }
+}
+
 // ログインし直しが必要なとき(トークンがない、更新できない)
 export class AuthRequiredError extends Error {
   constructor() {
     super('ログインの有効期限が切れました。もう一度ログインしてください。');
     this.name = 'AuthRequiredError';
   }
+}
+
+// サーバーに届かなかった、または応答が返らなかったとき。もう一度試せば直ることがある
+export class NetworkError extends Error {
+  constructor(message = '通信に失敗しました。接続を確認してください。') {
+    super(message);
+    this.name = 'NetworkError';
+  }
+}
+
+// fetch 自体の失敗(接続できない、時間切れ)だけを NetworkError にする。ほかはそのまま返す
+export function toNetworkError(e: unknown): unknown {
+  if (e instanceof DOMException && (e.name === 'TimeoutError' || e.name === 'AbortError')) {
+    return new NetworkError('応答がありませんでした。少し待ってからお試しください。');
+  }
+  if (e instanceof TypeError) return new NetworkError();
+  return e;
 }
 
 const CODE_MESSAGES: Record<string, string> = {
@@ -58,8 +83,7 @@ export function errorFromBody(status: number, body: unknown): ApiError {
 }
 
 export function describeError(e: unknown): string {
-  if (e instanceof ApiError || e instanceof AuthRequiredError) return e.message;
-  if (e instanceof TypeError) return '通信に失敗しました。接続を確認してください。';
-  if (e instanceof Error && e.message) return e.message;
-  return 'エラーが起きました。';
+  if (e instanceof ApiError || e instanceof AuthRequiredError || e instanceof NetworkError || e instanceof AppError) return e.message;
+  // それ以外(画面の側の不具合など)は、中身の英語の文を出さない
+  return 'エラーが起きました。画面を読み込み直してください。';
 }
