@@ -1,0 +1,464 @@
+// HTTP API。API Gateway が ID トークンを検証したあとに呼ばれる
+import { randomUUID } from 'node:crypto';
+import { Hono } from 'hono';
+import {
+  allowedGroupsOf,
+  getThreadAccess,
+  identityFromClaims,
+  isInvited,
+  type Identity,
+  type ThreadAccess,
+  type ThreadRole,
+} from './auth';
+import type { Aws, Member } from './aws';
+import type { Config } from './config';
+import { isUuid, type Db, type Queryable, type Row } from './db';
+import { HttpError, notFound } from './errors';
+import { checkFileLimit, checkRunLimits, checkThreadLimit, limitError } from './limits';
+import { threadPrefix } from './thread-deletion';
+import { jstDayStart, jstMonthStart } from './time';
+
+export interface Deps {
+  db: Db;
+  aws: Aws;
+  config: Config;
+  // S3 のファイル、記憶、行を消す(thread-deletion.ts)
+  deleteThread(threadId: string): Promise<void>;
+  now?: () => Date;
+}
+
+type Env = {
+  Bindings: { event?: { requestContext?: { authorizer?: { jwt?: { claims?: unknown } } } } };
+  Variables: { user: Identity };
+};
+
+const CONTENT_TYPES = ['application/pdf', 'image/png'];
+
+// 署名付き URL の期限(5 分)を過ぎても pending のままの行は、もうアップロードできない。
+// 作ってから 10 分を過ぎた pending は、期限切れとして扱う(数えない、返さない、次のアップロードのときに消す)
+const PENDING_EXPIRY_MINUTES = 10;
+
+const iso = (value: Date | null): string | null => (value ? new Date(value).toISOString() : null);
+
+function toThread(row: Row, role: ThreadRole) {
+  return {
+    id: row.id as string,
+    title: row.title as string,
+    ownerSub: row.owner_sub as string,
+    ownerName: row.owner_name as string,
+    role,
+    createdAt: iso(row.created_at)!,
+    lastRunAt: iso(row.last_run_at),
+  };
+}
+
+function toFile(row: Row) {
+  return {
+    id: row.id as string,
+    name: row.name as string,
+    contentType: row.content_type as string,
+    sizeBytes: Number(row.size_bytes),
+    status: row.status as string,
+    uploadedBy: row.uploaded_by as string,
+    createdAt: iso(row.created_at)!,
+  };
+}
+
+function toRun(row: Row) {
+  return {
+    id: row.id as string,
+    senderSub: row.sender_sub as string,
+    senderName: row.sender_name as string,
+    instruction: row.instruction as string,
+    status: row.status as string,
+    result: (row.result as string | null) ?? null,
+    error: (row.error as string | null) ?? null,
+    createdAt: iso(row.created_at)!,
+    startedAt: iso(row.started_at),
+    finishedAt: iso(row.finished_at),
+  };
+}
+
+const toMember = (row: Row): Member => ({
+  sub: row.user_sub,
+  email: row.user_email,
+  name: row.user_name,
+});
+
+// 文字数は、コードポイントで数える
+const length = (text: string) => [...text].length;
+
+const count = async (q: Queryable, sql: string, params: unknown[]): Promise<number> =>
+  Number((await q.query(sql, params)).rows[0]?.n ?? 0);
+
+export function createApp(deps: Deps) {
+  const { db, aws, config } = deps;
+  const limits = config.limits;
+  const now = deps.now ?? (() => new Date());
+  const app = new Hono<Env>();
+  const pendingExpiry = () => new Date(now().getTime() - PENDING_EXPIRY_MINUTES * 60_000);
+
+  app.onError((err, c) => {
+    if (err instanceof HttpError) {
+      return c.json({ error: err.code, message: err.message }, err.status);
+    }
+    console.error(err);
+    return c.json({ error: 'internal', message: 'サーバーでエラーが起きました。' }, 500);
+  });
+
+  app.notFound((c) => c.json({ error: 'not_found', message: '見つかりません。' }, 404));
+
+  // 招待されていない利用者は、DSQL に触る前に、ここで断る
+  app.use('*', async (c, next) => {
+    const user = identityFromClaims(c.env?.event?.requestContext?.authorizer?.jwt?.claims);
+    if (!user || !isInvited(user.groups, config.allowedGroups)) {
+      throw new HttpError(
+        403,
+        'not_invited',
+        '招待されていません。管理者にグループへの追加を依頼し、ログインし直してください。',
+      );
+    }
+    c.set('user', user);
+    await next();
+  });
+
+  // スレッドを扱う処理は、最初にこれを通す
+  async function requireAccess(user: Identity, threadId: string, ownerOnly = false): Promise<ThreadAccess> {
+    const access = await getThreadAccess(db, user.sub, threadId);
+    if (!access) throw notFound();
+    if (ownerOnly && access.role !== 'owner') {
+      throw new HttpError(403, 'forbidden', 'この操作は、スレッドの所有者だけができます。');
+    }
+    return access;
+  }
+
+  // 書き込みのトランザクションの中で呼ぶ。スレッドの行を、書き込んだものとして扱わせる。
+  // 並行する削除や追加と競合したら、どちらかがコミットで失敗して、やり直しになる
+  async function lockThread(q: Queryable, threadId: string): Promise<void> {
+    const res = await q.query('SELECT id FROM app.threads WHERE id = $1 FOR UPDATE', [threadId]);
+    if (res.rows.length === 0) throw notFound();
+  }
+
+  async function readBody(c: { req: { json(): Promise<unknown> } }): Promise<Record<string, unknown>> {
+    const body = await c.req.json().catch(() => null);
+    if (typeof body !== 'object' || body === null || Array.isArray(body)) {
+      throw new HttpError(400, 'invalid_request', 'リクエストの形式が正しくありません。');
+    }
+    return body as Record<string, unknown>;
+  }
+
+  // 自分と同じグループ(許可されたものに限る)の利用者。自分は除く
+  async function listShareableUsers(user: Identity): Promise<Member[]> {
+    const bySub = new Map<string, Member>();
+    for (const group of allowedGroupsOf(user.groups, config.allowedGroups)) {
+      for (const member of await aws.listGroupUsers(group)) {
+        if (member.sub !== user.sub) bySub.set(member.sub, member);
+      }
+    }
+    return [...bySub.values()].sort((a, b) => a.name.localeCompare(b.name, 'ja'));
+  }
+
+  async function listMembers(threadId: string): Promise<Member[]> {
+    const res = await db.query(
+      `SELECT user_sub, user_email, user_name FROM app.thread_members
+        WHERE thread_id = $1 ORDER BY added_at, user_sub`,
+      [threadId],
+    );
+    return res.rows.map(toMember);
+  }
+
+  async function findFile(threadId: string, fileId: string): Promise<Row> {
+    if (!isUuid(fileId)) throw notFound();
+    const res = await db.query('SELECT * FROM app.files WHERE id = $1 AND thread_id = $2', [
+      fileId,
+      threadId,
+    ]);
+    const row = res.rows[0];
+    if (!row) throw notFound();
+    return row;
+  }
+
+  // ---- 自分の情報 ----
+
+  app.get('/me', async (c) => {
+    const user = c.get('user');
+    const runsToday = await count(
+      db,
+      'SELECT count(*)::int AS n FROM app.usage_runs WHERE user_sub = $1 AND created_at >= $2',
+      [user.sub, jstDayStart(now())],
+    );
+    const threads = await count(db, 'SELECT count(*)::int AS n FROM app.threads WHERE owner_sub = $1', [
+      user.sub,
+    ]);
+    return c.json({
+      sub: user.sub,
+      email: user.email,
+      name: user.name,
+      groups: user.groups,
+      usage: {
+        runsToday,
+        dailyLimit: limits.dailyRunsPerUser,
+        threads,
+        threadLimit: limits.threadsPerUser,
+      },
+    });
+  });
+
+  app.get('/users', async (c) => c.json({ users: await listShareableUsers(c.get('user')) }));
+
+  // ---- スレッド ----
+
+  app.get('/threads', async (c) => {
+    const user = c.get('user');
+    const owned = await db.query('SELECT * FROM app.threads WHERE owner_sub = $1', [user.sub]);
+    const shared = await db.query(
+      `SELECT t.* FROM app.threads t
+         JOIN app.thread_members m ON m.thread_id = t.id
+        WHERE m.user_sub = $1`,
+      [user.sub],
+    );
+    const threads = [
+      ...owned.rows.map((r) => toThread(r, 'owner')),
+      ...shared.rows.map((r) => toThread(r, 'member')),
+    ];
+    // 最後に動きがあったものを先に
+    const activity = (t: { lastRunAt: string | null; createdAt: string }) => t.lastRunAt ?? t.createdAt;
+    threads.sort((a, b) => activity(b).localeCompare(activity(a)));
+    return c.json({ threads });
+  });
+
+  app.post('/threads', async (c) => {
+    const user = c.get('user');
+    const body = await readBody(c);
+    const title = typeof body.title === 'string' ? body.title.trim() : '';
+    if (length(title) < 1 || length(title) > 100) {
+      throw new HttpError(400, 'invalid_title', 'タイトルは 1〜100 文字で入力してください。');
+    }
+    const id = randomUUID();
+    const row = await db.tx(async (q) => {
+      const owned = await count(q, 'SELECT count(*)::int AS n FROM app.threads WHERE owner_sub = $1', [
+        user.sub,
+      ]);
+      const over = checkThreadLimit(owned, limits);
+      if (over) throw limitError(over, limits);
+      const res = await q.query(
+        `INSERT INTO app.threads (id, owner_sub, owner_name, title, created_at)
+         VALUES ($1, $2, $3, $4, $5) RETURNING *`,
+        [id, user.sub, user.name, title, now()],
+      );
+      return res.rows[0]!;
+    });
+    return c.json({ thread: toThread(row, 'owner') });
+  });
+
+  app.get('/threads/:id', async (c) => {
+    const { role, thread } = await requireAccess(c.get('user'), c.req.param('id'));
+    // 期限の切れた pending のファイルは、返さない
+    const files = await db.query(
+      `SELECT * FROM app.files
+        WHERE thread_id = $1 AND (status = 'ready' OR created_at >= $2)
+        ORDER BY created_at, id`,
+      [thread.id, pendingExpiry()],
+    );
+    const runs = await db.query('SELECT * FROM app.runs WHERE thread_id = $1 ORDER BY created_at, id', [
+      thread.id,
+    ]);
+    return c.json({
+      thread: toThread(thread, role),
+      members: await listMembers(thread.id),
+      files: files.rows.map(toFile),
+      runs: runs.rows.map(toRun),
+    });
+  });
+
+  app.delete('/threads/:id', async (c) => {
+    const { thread } = await requireAccess(c.get('user'), c.req.param('id'), true);
+    await deps.deleteThread(thread.id);
+    return c.body(null, 204);
+  });
+
+  // ---- ファイル ----
+
+  app.post('/threads/:id/files', async (c) => {
+    const user = c.get('user');
+    const { thread } = await requireAccess(user, c.req.param('id'));
+    const body = await readBody(c);
+    const name = typeof body.name === 'string' ? body.name.trim() : '';
+    const contentType = body.contentType;
+    const sizeBytes = body.sizeBytes;
+    if (length(name) < 1 || length(name) > 200) {
+      throw new HttpError(400, 'invalid_file_name', 'ファイル名は 1〜200 文字にしてください。');
+    }
+    if (typeof contentType !== 'string' || !CONTENT_TYPES.includes(contentType)) {
+      throw new HttpError(400, 'invalid_file_type', '添付できるのは PDF と PNG だけです。');
+    }
+    if (typeof sizeBytes !== 'number' || !Number.isInteger(sizeBytes) || sizeBytes < 1 || sizeBytes > limits.fileMaxBytes) {
+      throw new HttpError(
+        400,
+        'invalid_file_size',
+        `ファイルの大きさは ${Math.floor(limits.fileMaxBytes / 1024 / 1024)} MB までです。`,
+      );
+    }
+
+    const id = randomUUID();
+    const key = threadPrefix(thread.id) + id;
+    const { row, expiredKeys } = await db.tx(async (q) => {
+      await lockThread(q, thread.id);
+      // アップロードされないまま期限が切れた行は、数えずに消す(枠を埋め続けないようにする)
+      const expired = await q.query(
+        `DELETE FROM app.files WHERE thread_id = $1 AND status = 'pending' AND created_at < $2
+         RETURNING s3_key`,
+        [thread.id, pendingExpiry()],
+      );
+      const files = await count(q, 'SELECT count(*)::int AS n FROM app.files WHERE thread_id = $1', [
+        thread.id,
+      ]);
+      const over = checkFileLimit(files, limits);
+      if (over) throw limitError(over, limits);
+      const res = await q.query(
+        `INSERT INTO app.files (id, thread_id, name, content_type, size_bytes, s3_key, status, uploaded_by, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, 'pending', $7, $8) RETURNING *`,
+        [id, thread.id, name, contentType, sizeBytes, key, user.sub, now()],
+      );
+      return { row: res.rows[0]!, expiredKeys: expired.rows.map((r) => r.s3_key as string) };
+    });
+    // 消した行のキーに、オブジェクトだけが置かれていることがある。失敗しても、スレッドの削除で消える
+    for (const expiredKey of expiredKeys) {
+      await aws.deleteObject(expiredKey).catch((err) => console.error(err));
+    }
+    const upload = await aws.presignUpload(key, contentType);
+    return c.json({ file: toFile(row), upload });
+  });
+
+  app.post('/threads/:id/files/:fileId/complete', async (c) => {
+    const { thread } = await requireAccess(c.get('user'), c.req.param('id'));
+    const file = await findFile(thread.id, c.req.param('fileId'));
+    if (file.status === 'ready') return c.json({ file: toFile(file) });
+    const size = await aws.objectSize(file.s3_key);
+    if (size === null) {
+      throw new HttpError(409, 'file_not_uploaded', 'ファイルが、まだアップロードされていません。');
+    }
+    const res = await db.query(
+      `UPDATE app.files SET status = 'ready', size_bytes = $3
+        WHERE id = $1 AND thread_id = $2 RETURNING *`,
+      [file.id, thread.id, size],
+    );
+    if (!res.rows[0]) throw notFound();
+    return c.json({ file: toFile(res.rows[0]) });
+  });
+
+  app.get('/threads/:id/files/:fileId/url', async (c) => {
+    const { thread } = await requireAccess(c.get('user'), c.req.param('id'));
+    const file = await findFile(thread.id, c.req.param('fileId'));
+    if (file.status !== 'ready') {
+      throw new HttpError(409, 'file_not_uploaded', 'ファイルが、まだアップロードされていません。');
+    }
+    return c.json({ url: await aws.presignDownload(file.s3_key, file.name) });
+  });
+
+  // ---- 実行(指示) ----
+
+  app.post('/threads/:id/runs', async (c) => {
+    const user = c.get('user');
+    const { thread } = await requireAccess(user, c.req.param('id'));
+    const body = await readBody(c);
+    const instruction = typeof body.instruction === 'string' ? body.instruction.trim() : '';
+    if (length(instruction) < 1 || length(instruction) > 4000) {
+      throw new HttpError(400, 'invalid_instruction', '指示は 1〜4000 文字で入力してください。');
+    }
+
+    const id = randomUUID();
+    // 上限の判定、実行と利用量の追加、last_run_at の更新を、1つのトランザクションで行う
+    const row = await db.tx(async (q) => {
+      const at = now();
+      // スレッドの行を更新するので、同じスレッドへの並行する指示や削除とは、競合してやり直しになる
+      const touched = await q.query('UPDATE app.threads SET last_run_at = $2 WHERE id = $1', [thread.id, at]);
+      if (touched.rowCount === 0) throw notFound();
+      const over = checkRunLimits(
+        {
+          threadRuns: await count(q, 'SELECT count(*)::int AS n FROM app.runs WHERE thread_id = $1', [
+            thread.id,
+          ]),
+          dailyRuns: await count(
+            q,
+            'SELECT count(*)::int AS n FROM app.usage_runs WHERE user_sub = $1 AND created_at >= $2',
+            [user.sub, jstDayStart(at)],
+          ),
+          monthlyRuns: await count(q, 'SELECT count(*)::int AS n FROM app.usage_runs WHERE created_at >= $1', [
+            jstMonthStart(at),
+          ]),
+        },
+        limits,
+      );
+      if (over) throw limitError(over, limits);
+      const res = await q.query(
+        `INSERT INTO app.runs (id, thread_id, sender_sub, sender_name, instruction, status, created_at)
+         VALUES ($1, $2, $3, $4, $5, 'queued', $6) RETURNING *`,
+        [id, thread.id, user.sub, user.name, instruction, at],
+      );
+      await q.query('INSERT INTO app.usage_runs (run_id, user_sub, created_at) VALUES ($1, $2, $3)', [
+        id,
+        user.sub,
+        at,
+      ]);
+      return res.rows[0]!;
+    });
+
+    try {
+      await aws.enqueueRun(id, thread.id);
+    } catch (err) {
+      // キューに入らなかった実行が queued のまま残らないようにする。利用量は戻さない
+      console.error(err);
+      await db.query(
+        `UPDATE app.runs SET status = 'failed', error = $2, finished_at = $3 WHERE id = $1 AND status = 'queued'`,
+        [id, '実行を受け付けられませんでした。', now()],
+      );
+      throw new HttpError(500, 'internal', '実行を受け付けられませんでした。');
+    }
+    return c.json({ run: toRun(row) }, 202);
+  });
+
+  // ---- 共有 ----
+
+  app.post('/threads/:id/members', async (c) => {
+    const user = c.get('user');
+    const { thread } = await requireAccess(user, c.req.param('id'), true);
+    const body = await readBody(c);
+    // 相手が、所有者と同じグループにいることを、サーバーでも確かめる
+    const target = (await listShareableUsers(user)).find((m) => m.sub === body.sub);
+    if (!target) {
+      throw new HttpError(400, 'invalid_member', '共有できるのは、同じグループの利用者だけです。');
+    }
+    await db.tx(async (q) => {
+      await lockThread(q, thread.id);
+      const exists = await q.query(
+        'SELECT 1 FROM app.thread_members WHERE thread_id = $1 AND user_sub = $2',
+        [thread.id, target.sub],
+      );
+      if (exists.rows.length > 0) return;
+      await q.query(
+        `INSERT INTO app.thread_members (thread_id, user_sub, user_email, user_name, added_at)
+         VALUES ($1, $2, $3, $4, $5)`,
+        [thread.id, target.sub, target.email, target.name, now()],
+      );
+    });
+    return c.json({ members: await listMembers(thread.id) });
+  });
+
+  // 所有者は誰でも外せる。メンバーは、自分だけを外せる(共有を抜ける)
+  app.delete('/threads/:id/members/:sub', async (c) => {
+    const user = c.get('user');
+    const { role, thread } = await requireAccess(user, c.req.param('id'));
+    const sub = c.req.param('sub');
+    if (role !== 'owner' && sub !== user.sub) {
+      throw new HttpError(403, 'forbidden', 'この操作は、スレッドの所有者だけができます。');
+    }
+    await db.query('DELETE FROM app.thread_members WHERE thread_id = $1 AND user_sub = $2', [
+      thread.id,
+      sub,
+    ]);
+    return c.body(null, 204);
+  });
+
+  return app;
+}
