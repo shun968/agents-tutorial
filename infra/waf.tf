@@ -58,6 +58,7 @@ resource "aws_wafv2_web_acl" "web" {
   }
 
   # API への要求の、送信元をまたいだ合計。多数の IP アドレスからの要求で、Lambda を動かし続けられないようにする。
+  # 数えるのは、トークンのヘッダーが付いた要求だけ。付いていない要求は、CloudFront の関数が断り、Lambda に届かない。
   # 上限に達している間は、ふつうの利用者の API の呼び出しも断られる
   rule {
     name     = "rate-api-total"
@@ -74,8 +75,72 @@ resource "aws_wafv2_web_acl" "web" {
         aggregate_key_type    = "CONSTANT"
 
         scope_down_statement {
+          and_statement {
+            statement {
+              byte_match_statement {
+                search_string         = "/api/"
+                positional_constraint = "STARTS_WITH"
+
+                field_to_match {
+                  uri_path {}
+                }
+
+                text_transformation {
+                  priority = 0
+                  type     = "URL_DECODE"
+                }
+              }
+            }
+
+            statement {
+              size_constraint_statement {
+                comparison_operator = "GT"
+                size                = 0
+
+                field_to_match {
+                  single_header {
+                    name = "x-id-token"
+                  }
+                }
+
+                text_transformation {
+                  priority = 0
+                  type     = "NONE"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    visibility_config {
+      cloudwatch_metrics_enabled = true
+      metric_name                = "${var.name}-rate-api-total"
+      sampled_requests_enabled   = false
+    }
+  }
+
+  # 画面のファイル(/assets/ 以下)への要求の、送信元をまたいだ合計。
+  # でたらめなファイル名は、キャッシュに当たらず、毎回 S3 に届く。その数を抑える。
+  # ふつうの利用では、ブラウザーと CloudFront がキャッシュするので、数は少ない
+  rule {
+    name     = "rate-assets-total"
+    priority = 4
+
+    action {
+      block {}
+    }
+
+    statement {
+      rate_based_statement {
+        limit                 = var.waf_rate_limit.assets_total
+        evaluation_window_sec = 300
+        aggregate_key_type    = "CONSTANT"
+
+        scope_down_statement {
           byte_match_statement {
-            search_string         = "/api/"
+            search_string         = "/assets/"
             positional_constraint = "STARTS_WITH"
 
             field_to_match {
@@ -93,7 +158,7 @@ resource "aws_wafv2_web_acl" "web" {
 
     visibility_config {
       cloudwatch_metrics_enabled = true
-      metric_name                = "${var.name}-rate-api-total"
+      metric_name                = "${var.name}-rate-assets-total"
       sampled_requests_enabled   = false
     }
   }
