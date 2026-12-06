@@ -154,3 +154,25 @@ def test_deadline_and_tool_budget_refuse_runs(request_obj):
     now[0] = 11.0
     assert "制限時間" in json.loads(runner.run("3"))["error"]
     assert len([i for i in client.invocations if i["name"] == "executeCode"]) == 1
+
+
+def test_session_timeout_follows_remaining_deadline(request_obj):
+    from checker.limits import Deadline
+
+    def started_with(remaining):
+        now = [0.0]
+        client = FakeInterpreter()
+        runner = CodeRunner(client, FakeS3(), "ci-1", "bucket", request_obj, 5, Deadline(remaining, lambda: now[0]))
+        runner.run("1")
+        return client.started[0]["sessionTimeoutSeconds"]
+
+    assert started_with(270) == 300
+    assert started_with(12.2) == 43
+    assert started_with(0.001) == 31
+    assert started_with(100_000) == 28_800  # API の上限
+
+
+def test_session_timeout_without_deadline(request_obj):
+    runner, client, _ = make(request_obj)
+    runner.run("1")
+    assert client.started[0]["sessionTimeoutSeconds"] == 600

@@ -236,7 +236,7 @@ def test_turn_limit_is_passed_and_limit_stop_is_an_error():
     assert session.agentcore.created == []
 
     _, captured = run(session, lambda kwargs: SimpleNamespace(stop_reason="end_turn", message={"content": [{"text": "ok"}]}))
-    assert captured["call_kwargs"] == {"limits": {"turns": 20}}
+    assert captured["call_kwargs"] == {"limits": {"turns": 20, "total_tokens": 600_000}}
 
 
 def validation_error():
@@ -303,3 +303,75 @@ def test_agent_gets_deadline_hook():
 
     _, captured = run(FakeSession(), lambda kwargs: SimpleNamespace(stop_reason="end_turn", message={"content": [{"text": "ok"}]}))
     assert isinstance(captured["hooks"][0], DeadlineHook)
+
+
+def test_retry_carries_turns_and_tokens_already_used():
+    session = FakeSession()
+    seen_limits = []
+
+    def factory(**kwargs):
+        hook = kwargs["hooks"][0]
+
+        class FakeAgent:
+            event_loop_metrics = SimpleNamespace(accumulated_usage={"totalTokens": 0})
+
+            def __call__(self, content, limits):
+                seen_limits.append(dict(limits))
+                if len(seen_limits) == 1:
+                    # 1 回目の試みで、3 ターンと 1000 トークンを使ってから断られる
+                    hook.turns += 3
+                    self.event_loop_metrics.accumulated_usage["totalTokens"] = 1000
+                    raise validation_error()
+                return SimpleNamespace(stop_reason="end_turn", message={"content": [{"text": "ok"}]})
+
+        return FakeAgent()
+
+    request = parse_payload(make_payload())
+    assert service.run_agent(request, SETTINGS, session=session, agent_factory=factory) == "ok"
+    assert seen_limits == [
+        {"turns": 20, "total_tokens": 600_000},
+        {"turns": 17, "total_tokens": 599_000},
+    ]
+
+
+def test_retry_is_refused_when_first_attempt_used_up_the_caps():
+    import dataclasses
+
+    settings = dataclasses.replace(SETTINGS, total_tokens_limit=1000)
+    calls = []
+
+    def factory(**kwargs):
+        class FakeAgent:
+            event_loop_metrics = SimpleNamespace(accumulated_usage={"totalTokens": 1000})
+
+            def __call__(self, content, limits):
+                calls.append(1)
+                raise validation_error()
+
+        return FakeAgent()
+
+    with pytest.raises(service.RunLimitReached) as raised:
+        service.run_agent(parse_payload(make_payload()), settings, session=FakeSession(), agent_factory=factory)
+    assert "total_tokens" in str(raised.value) and len(calls) == 1
+
+
+def test_token_limit_stop_gives_a_clear_error(monkeypatch):
+    for name in ["MEMORY_ID", "GATEWAY_URL", "CODE_INTERPRETER_ID", "FILES_BUCKET"]:
+        monkeypatch.setenv(name, "https://gw.example.com/mcp" if name == "GATEWAY_URL" else "x")
+    session = FakeSession()
+    with pytest.raises(service.RunLimitReached):
+        run(session, lambda kwargs: SimpleNamespace(stop_reason="limit_total_tokens", message={"content": []}))
+    assert session.agentcore.created == []
+
+    def stop(request, settings):
+        raise service.RunLimitReached("limit_total_tokens")
+
+    monkeypatch.setattr(service, "run_agent", stop)
+    result = service.handle(make_payload())
+    assert set(result) == {"error"} and "トークン" in result["error"]
+
+    from checker.config import load_settings
+
+    assert load_settings().total_tokens_limit == 600_000
+    monkeypatch.setenv("LIMIT_TOTAL_TOKENS", "1234")
+    assert load_settings().total_tokens_limit == 1234

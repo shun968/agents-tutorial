@@ -18,6 +18,7 @@ class Settings:
     run_deadline_seconds: float = 270.0
     tool_calls_limit: int = 15
     model_turns_limit: int = 20
+    total_tokens_limit: int = 600_000
 
 
 def load_settings() -> Settings:
@@ -43,4 +44,6 @@ def load_settings() -> Settings:
         # ツールの呼び出し(3 種類の合計)と、モデルの呼び出しの回数の上限
         tool_calls_limit=int(os.environ.get("LIMIT_TOOL_CALLS") or "15"),
         model_turns_limit=int(os.environ.get("LIMIT_MODEL_TURNS") or "20"),
+        # 1回の実行で使う、入力と出力のトークンの合計
+        total_tokens_limit=int(os.environ.get("LIMIT_TOTAL_TOKENS") or "600000"),
     )

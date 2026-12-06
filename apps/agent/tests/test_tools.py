@@ -103,3 +103,30 @@ def test_deadline_refuses_file_tools(request_obj):
     assert "制限時間" in json.loads(toolbox.get_file_info(PDF))["error"]
     assert "制限時間" in json.loads(toolbox.extract_pdf_text(PDF))["error"]
     assert len(gateway.calls) == 1
+
+
+def test_identical_extract_is_refused_but_other_ranges_and_failures_are_not(request_obj):
+    toolbox, gateway = make(request_obj)
+    assert toolbox.extract_pdf_text(PDF, 1, 2) == '{"ok": true}'
+    again = json.loads(toolbox.extract_pdf_text(PDF, 1, 2))
+    assert "すでに" in again["error"]
+    toolbox.extract_pdf_text(PDF, 2, 3)
+    toolbox.extract_pdf_text(PDF)
+    assert "error" in json.loads(toolbox.extract_pdf_text(PDF))
+    assert len(gateway.calls) == 3
+
+    class Failing(FakeGateway):
+        def call_tool(self, name, arguments):
+            super().call_tool(name, arguments)
+            if len(self.calls) == 1:
+                raise RuntimeError("temporary")
+            return "{}"
+
+    failing = Failing()
+    toolbox = FileToolbox(request_obj, failing, "file-tools")
+    try:
+        toolbox.extract_pdf_text(PDF)
+    except RuntimeError:
+        pass
+    # 失敗した呼び出しは、やり直せる
+    assert toolbox.extract_pdf_text(PDF) == "{}"

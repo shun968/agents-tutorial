@@ -5,6 +5,7 @@
 """
 
 import json
+import threading
 
 from strands import tool
 
@@ -38,6 +39,9 @@ class FileToolbox:
         self._target = target
         self._deadline = deadline
         self._budget = budget
+        # すでに返したテキスト抽出(ファイルとページの範囲)。同じものを、文脈に何度も入れない
+        self._extracted: set[tuple] = set()
+        self._lock = threading.Lock()
 
     def _refusal(self) -> str | None:
         """締め切りか回数の上限で断る場合の文面。呼べるなら None(1 回分を使う)。"""
@@ -78,7 +82,18 @@ class FileToolbox:
             extra[key] = value
         if "first_page" in extra and "last_page" in extra and extra["first_page"] > extra["last_page"]:
             return _error("first_page は last_page 以下にする")
-        return self._call("extract_pdf_text", f.file_id, extra)
+        key = (f.file_id, extra.get("first_page"), extra.get("last_page"))
+        with self._lock:
+            if key in self._extracted:
+                return _error("同じファイルとページの範囲のテキストは、すでに上で返した。それを使うこと")
+            self._extracted.add(key)
+        try:
+            return self._call("extract_pdf_text", f.file_id, extra)
+        except Exception:
+            # 失敗した呼び出しは、やり直せるようにする
+            with self._lock:
+                self._extracted.discard(key)
+            raise
 
 
 def build_tools(toolbox: FileToolbox, runner: CodeRunner) -> list:

@@ -2,13 +2,18 @@
 
 import json
 import logging
+import math
 import threading
 
 from .limits import DEADLINE_MESSAGE, Deadline, ToolBudget
 
 logger = logging.getLogger(__name__)
 
+# 締め切りがないときのセッションの寿命
 SESSION_TIMEOUT_SECONDS = 600
+# 締め切りの残りに足す余裕。API が受け付ける範囲は 1〜28800 秒
+SESSION_TIMEOUT_MARGIN_SECONDS = 30
+SESSION_TIMEOUT_MAX_SECONDS = 28_800
 MAX_OUTPUT_CHARS = 20_000
 # 添付の上限(10 MB)より大きいものは読まない
 MAX_FILE_BYTES = 10 * 1024 * 1024
@@ -91,9 +96,16 @@ class CodeRunner:
         response = self._client.start_code_interpreter_session(
             codeInterpreterIdentifier=self._interpreter_id,
             name=f"run-{self._request.run_id}",
-            sessionTimeoutSeconds=SESSION_TIMEOUT_SECONDS,
+            sessionTimeoutSeconds=self._session_timeout(),
         )
         self._session_id = response["sessionId"]
+
+    def _session_timeout(self) -> int:
+        """実行が外から止められても、セッションが長く残らないようにする。"""
+        if self._deadline is None:
+            return SESSION_TIMEOUT_SECONDS
+        seconds = math.ceil(self._deadline.remaining()) + SESSION_TIMEOUT_MARGIN_SECONDS
+        return max(1, min(seconds, SESSION_TIMEOUT_MAX_SECONDS))
 
     def _upload_missing(self) -> list[str]:
         """まだ置けていない添付ファイルを、作業ディレクトリに置く。置けなかったものの sandbox_path を返す。"""

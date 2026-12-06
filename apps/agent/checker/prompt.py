@@ -57,11 +57,15 @@ def png_size(data: bytes) -> tuple[int, int] | None:
     return width, height
 
 
-def png_is_decodable(data: bytes) -> bool:
-    """チャンクをたどり、長さと CRC、IEND の有無、IDAT が zlib で展開できるかを確かめる。"""
+def png_check(data: bytes) -> str:
+    """PNG を調べ、"ok"、"too_large"(正しいが、大きすぎて渡せない)、"broken"(壊れている)のどれかを返す。
+
+    チャンクをたどり、長さと CRC、IEND の有無、IDAT が zlib で展開できるかを確かめる。
+    """
     size = png_size(data)
-    if size is None or min(size) < 1 or max(size) > MAX_IMAGE_SIDE:
-        return False
+    if size is None or min(size) < 1:
+        return "broken"
+    too_large = max(size) > MAX_IMAGE_SIDE
     inflater = zlib.decompressobj()
     inflated = 0
     seen_idat = False
@@ -71,10 +75,10 @@ def png_is_decodable(data: bytes) -> bool:
         kind = data[pos + 4 : pos + 8]
         end = pos + 8 + length
         if end + 4 > len(data):
-            return False
+            return "broken"
         body = data[pos + 8 : end]
         if struct.unpack(">I", data[end : end + 4])[0] != zlib.crc32(kind + body):
-            return False
+            return "broken"
         if kind == b"IDAT":
             seen_idat = True
             try:
@@ -83,14 +87,21 @@ def png_is_decodable(data: bytes) -> bool:
                 while chunk:
                     inflated += len(inflater.decompress(chunk, 1 << 20))
                     if inflated > MAX_INFLATED_BYTES:
-                        return False
+                        # ここまでは正しい。壊れているとは言えない
+                        return "too_large"
                     chunk = inflater.unconsumed_tail
             except zlib.error:
-                return False
+                return "broken"
         elif kind == b"IEND":
-            return seen_idat and inflater.eof
+            if not (seen_idat and inflater.eof):
+                return "broken"
+            return "too_large" if too_large else "ok"
         pos = end + 4
-    return False
+    return "broken"
+
+
+def png_is_decodable(data: bytes) -> bool:
+    return png_check(data) == "ok"
 
 
 def _safe_name(name: str) -> str:
@@ -115,9 +126,10 @@ def _select_images(request: RunRequest, load_bytes) -> tuple[dict[str, bytes], d
             logger.exception("failed to load image %s", f.file_id)
             notes[f.file_id] = NOTE_UNREADABLE
             continue
-        if data is None:
+        state = "too_large" if data is None else png_check(data)
+        if state == "too_large":
             notes[f.file_id] = NOTE_TOO_LARGE
-        elif not png_is_decodable(data):
+        elif state == "broken":
             notes[f.file_id] = NOTE_BROKEN
         elif total + len(data) > MAX_TOTAL_IMAGE_BYTES:
             notes[f.file_id] = NOTE_TOTAL
