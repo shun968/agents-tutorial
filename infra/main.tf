@@ -9,6 +9,9 @@ locals {
   # バケット名と Cognito のドメインを一意にするための接尾辞。アカウント ID そのものは出さない
   suffix = substr(sha256(local.account_id), 0, 8)
 
+  files_bucket_name     = "${var.name}-files-${local.suffix}"
+  cognito_domain_prefix = "${var.name}-${local.suffix}"
+
   web_origin = "https://${aws_cloudfront_distribution.web.domain_name}"
 
   # 画面からの呼び出しを許すオリジン

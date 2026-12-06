@@ -1,7 +1,7 @@
 # 添付ファイルと、エージェントの成果物を置くバケット。
 
 resource "aws_s3_bucket" "files" {
-  bucket = "${var.name}-files-${local.suffix}"
+  bucket = local.files_bucket_name
 }
 
 resource "aws_s3_bucket_public_access_block" "files" {
@@ -26,7 +26,7 @@ resource "aws_s3_bucket_cors_configuration" "files" {
 }
 
 # スレッドの保持期間(最後の指示から 30 日)は、作成日からの日数では表せないため、
-# ライフサイクルではなく、日次の掃除(queue.tf)で消す。ここでは、中断したアップロードだけを片付ける
+# ライフサイクルではなく、日次の掃除(queue.tf)で消す
 resource "aws_s3_bucket_lifecycle_configuration" "files" {
   bucket = aws_s3_bucket.files.id
 
@@ -38,6 +38,22 @@ resource "aws_s3_bucket_lifecycle_configuration" "files" {
 
     abort_incomplete_multipart_upload {
       days_after_initiation = 1
+    }
+  }
+
+  # 画面からのアップロードは、いったん uploads/ に入る。API が中身を確かめて threads/ に写し、
+  # エージェントとツールは threads/ だけを読む。受け付けが済まなかったものと、
+  # スレッドを消したあとに届いたものは、ここで消える
+  rule {
+    id     = "expire-staged-uploads"
+    status = "Enabled"
+
+    filter {
+      prefix = "uploads/"
+    }
+
+    expiration {
+      days = 1
     }
   }
 }
