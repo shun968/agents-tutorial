@@ -44,7 +44,14 @@ export type Me = {
   email: string;
   name: string;
   groups: string[];
-  usage: { runsToday: number; dailyLimit: number; threads: number; threadLimit: number };
+  usage: {
+    runsToday: number;
+    dailyLimit: number;
+    threads: number;
+    threadLimit: number;
+    // 今月の費用の見積もりが上限に達し、新しい指示を止めている。古い API では付かないので、ないときは false として扱う
+    monthlyCostStopped?: boolean;
+  };
 };
 
 export type ThreadDetail = { thread: Thread; members: Member[]; files: FileItem[]; runs: Run[] };

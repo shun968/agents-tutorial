@@ -168,3 +168,27 @@ it('完了の通知が、通信以外の理由で失敗したら、やり直さ�
   await waitFor(() => expect(screen.getByText(/アップロード未完了/)).toBeTruthy());
   expect(completeFile).toHaveBeenCalledOnce();
 });
+
+it('送信が費用の上限で断られたら、理由を出し、利用状況を読み直させる', async () => {
+  const getThread = vi.fn<Api['getThread']>().mockResolvedValue(detail([]));
+  const { onUsageChanged } = mount({
+    getThread,
+    createRun: vi.fn(async () => {
+      throw new ApiError(429, 'limit_monthly_cost', '今月の費用の上限に達したため、新しい指示を受け付けていません。来月になると再開します。');
+    }),
+  });
+  await screen.findByText(/まだ指示はありません/);
+  sendInstruction('確認して');
+  expect((await screen.findByRole('alert')).textContent).toContain('今月の費用の上限');
+  expect(onUsageChanged).toHaveBeenCalledOnce();
+});
+
+it('/me が止まっていると言っている間は、送信できない', async () => {
+  setApi({ getThread: vi.fn(async () => detail([run('r1', 'succeeded', '前の指示')])) } as Partial<Api> as Api);
+  const stopped: Me = { ...me, usage: { ...me.usage, monthlyCostStopped: true } };
+  render(<ThreadPage threadId="t1" me={stopped} onUsageChanged={vi.fn()} />);
+  expect(await screen.findByText('前の指示 の結果')).toBeTruthy();
+  fireEvent.change(screen.getByLabelText('検証の指示'), { target: { value: '確認して' } });
+  expect((screen.getByRole('button', { name: '送信' }) as HTMLButtonElement).disabled).toBe(true);
+  expect(screen.getByRole('status', { name: '費用の上限' })).toBeTruthy();
+});

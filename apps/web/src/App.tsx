@@ -27,7 +27,7 @@ async function setup(): Promise<{ config: AppConfig; phase: Phase }> {
   if (import.meta.env.DEV && MOCK) {
     // 偽物の API は、開発のときだけ読み込む(本番の成果物には入れない)
     const { createMockApi } = await import('./api/mock');
-    setApi(createMockApi({ notInvited: MOCK === 'not_invited', onNotInvited: () => events.dispatchEvent(new Event('notInvited')) }));
+    setApi(createMockApi({ notInvited: MOCK === 'not_invited', costStopped: MOCK === 'cost_stopped', onNotInvited: () => events.dispatchEvent(new Event('notInvited')) }));
   } else {
     setApi(
       createHttpApi(config, {

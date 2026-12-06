@@ -20,7 +20,7 @@ const fail = (status: number, code: string): never => {
 const iso = (msAgo = 0) => new Date(Date.now() - msAgo).toISOString();
 const wait = (ms = 150) => new Promise((r) => setTimeout(r, ms));
 
-export function createMockApi(opts: { notInvited?: boolean; onNotInvited?: () => void } = {}): Api {
+export function createMockApi(opts: { notInvited?: boolean; costStopped?: boolean; onNotInvited?: () => void } = {}): Api {
   const blobs = new Map<string, Blob>();
   let runsToday = 1;
 
@@ -87,7 +87,7 @@ export function createMockApi(opts: { notInvited?: boolean; onNotInvited?: () =>
   return {
     async getMe() {
       await guard();
-      return { ...ME, groups: ['members'], usage: { runsToday, dailyLimit: DAILY_LIMIT, threads: rows.filter((r) => r.thread.ownerSub === ME.sub).length, threadLimit: THREAD_LIMIT } };
+      return { ...ME, groups: ['members'], usage: { runsToday, dailyLimit: DAILY_LIMIT, threads: rows.filter((r) => r.thread.ownerSub === ME.sub).length, threadLimit: THREAD_LIMIT, monthlyCostStopped: opts.costStopped === true } };
     },
     async listThreads() {
       await guard();
@@ -146,6 +146,7 @@ export function createMockApi(opts: { notInvited?: boolean; onNotInvited?: () =>
     async createRun(threadId, instruction) {
       await guard();
       const { row } = find(threadId);
+      if (opts.costStopped) fail(429, 'limit_monthly_cost');
       if (runsToday >= DAILY_LIMIT) fail(429, 'limit_daily_runs');
       if (row.runs.length >= MAX_RUNS_PER_THREAD) fail(429, 'limit_thread_runs');
       const run: Run = { id: crypto.randomUUID(), senderSub: ME.sub, senderName: ME.name, instruction, status: 'queued', result: null, error: null, createdAt: iso(), startedAt: null, finishedAt: null };
