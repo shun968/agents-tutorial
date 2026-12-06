@@ -18,7 +18,7 @@
 ```bash
 uv sync            # 開発用の環境
 uv run pytest      # テスト(S3 は botocore の Stubber で差し替える)
-./build.sh         # dist/lambda.zip を作る(handler.py と pypdf。boto3 はランタイムのものを使う)
+./build.sh         # dist/lambda.zip を作る(handler.py、pypdf、cryptography。boto3 はランタイムのものを使う)
 ```
 
 環境変数: `FILES_BUCKET`、`LIMIT_PDF_MAX_PAGES`。任意: `LIMIT_FILE_MAX_BYTES`(既定 10485760)。
@@ -26,5 +26,6 @@ uv run pytest      # テスト(S3 は botocore の Stubber で差し替える)
 ## 確かめていないこと
 
 - Gateway から呼ばれたときの event と context の形(公式ページの説明のとおりに実装した。実機では確かめていない)
-- AES で暗号化された PDF は、`cryptography` を入れていないため、パスワードが空でも読めない(`encrypted: true` とだけ返す)
+- パスワードつきで暗号化された PDF は、中身を読めない。`get_file_info` は `encrypted: true` と `page_count: null` を返し、`extract_pdf_text` はエラーを返す(パスワードが空の暗号化は、RC4 でも AES でも読める)
+- `cryptography` の arm64 のホイールが Lambda で読み込めること(手元は x86_64 のため、ZIP の中身は実行していない)
 - 画像だけの PDF(スキャン)からは、テキストは取れない

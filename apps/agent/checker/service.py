@@ -5,11 +5,13 @@ import logging
 # boto3 のクライアントを作る前に読み込む(SDK の説明に従う)
 import bedrock_agentcore  # noqa: F401
 import boto3
+from botocore.exceptions import ClientError
 from strands import Agent
 from strands.models import BedrockModel
 
 from . import memory
 from .config import Settings, load_settings
+from .limits import Deadline, DeadlineHook, RunTimeout, ToolBudget
 from .gateway import GatewayClient
 from .interpreter import CodeRunner
 from .payload import PayloadError, RunRequest, parse_payload
@@ -29,7 +31,26 @@ def _result_text(result) -> str:
     return text or EMPTY_RESULT
 
 
-def run_agent(request: RunRequest, settings: Settings, session=None, agent_factory=Agent) -> str:
+class RunLimitReached(RuntimeError):
+    """モデルの呼び出しの回数が上限に達した。"""
+
+
+def _is_validation_error(error: BaseException | None) -> bool:
+    """Bedrock が入力を受け付けなかったか(ValidationException)。原因の連なりもたどる。"""
+    for _ in range(5):
+        if error is None:
+            return False
+        if isinstance(error, ClientError) and error.response.get("Error", {}).get("Code") == "ValidationException":
+            return True
+        error = error.__cause__ or error.__context__
+    return False
+
+
+def run_agent(
+    request: RunRequest, settings: Settings, session=None, agent_factory=Agent, deadline: Deadline | None = None
+) -> str:
+    # 締め切りは、実行の最初から測る
+    deadline = deadline or Deadline(settings.run_deadline_seconds)
     session = session or boto3.Session(region_name=settings.region)
     agentcore = session.client("bedrock-agentcore")
     s3 = session.client("s3")
@@ -46,6 +67,7 @@ def run_agent(request: RunRequest, settings: Settings, session=None, agent_facto
         credentials_provider=lambda: session.get_credentials().get_frozen_credentials(),
         protocol_version=settings.mcp_protocol_version,
     )
+    budget = ToolBudget(settings.tool_calls_limit)
     runner = CodeRunner(
         client=agentcore,
         s3=s3,
@@ -53,18 +75,48 @@ def run_agent(request: RunRequest, settings: Settings, session=None, agent_facto
         bucket=settings.files_bucket,
         request=request,
         limit=settings.code_runs_limit,
+        deadline=deadline,
+        budget=budget,
     )
-    try:
+    tools = build_tools(FileToolbox(request, gateway, settings.gateway_target, deadline, budget), runner)
+
+    def ask(content: list[dict]):
         agent = agent_factory(
             model=BedrockModel(boto_session=session, model_id=settings.model_id, max_tokens=MAX_OUTPUT_TOKENS),
             system_prompt=SYSTEM_PROMPT,
-            messages=history,
-            tools=build_tools(FileToolbox(request, gateway, settings.gateway_target), runner),
+            # Agent は渡したリストを書き換えるので、毎回写しを渡す
+            messages=list(history),
+            tools=tools,
             callback_handler=None,
+            hooks=[DeadlineHook(deadline)],
         )
-        text = _result_text(agent(build_user_content(request, load_bytes)))
+        # モデルの呼び出しの回数にも上限を置く。達すると、例外ではなく stop_reason で分かる
+        result = agent(content, limits={"turns": settings.model_turns_limit})
+        if str(getattr(result, "stop_reason", "")).startswith("limit_"):
+            raise RunLimitReached(result.stop_reason)
+        return result
+
+    try:
+        content = build_user_content(request, load_bytes)
+        try:
+            result = ask(content)
+        except Exception as e:  # noqa: BLE001
+            # 締め切りのフックの例外は、Strands が別の例外に包んで出す。締め切り後の失敗は、時間切れとして扱う
+            if deadline.expired():
+                raise RunTimeout("deadline exceeded") from e
+            has_images = any("image" in block for block in content)
+            if not (has_images and _is_validation_error(e)):
+                raise
+            # 画像が原因で断られた可能性がある。画像を付けずに、1 回だけやり直す
+            logger.warning("model rejected the request with images; retrying without images")
+            result = ask(build_user_content(request, load_bytes, attach_images=False))
+        text = _result_text(result)
     finally:
         runner.close()
+
+    if deadline.expired():
+        # 途中で切り上げた結果は、記憶にも残さない
+        raise RunTimeout("deadline exceeded")
 
     try:
         memory.save_turn(agentcore, settings.memory_id, request.thread_id, request.run_id, request.instruction, text)
@@ -81,6 +133,12 @@ def handle(payload: object) -> dict:
         return {"error": f"入力が不正です: {e}"}
     try:
         return {"result": run_agent(request, load_settings())}
+    except RunLimitReached:
+        logger.warning("run reached the model turn limit")
+        return {"error": "処理の回数が上限に達したため、途中で止めました"}
+    except RunTimeout:
+        logger.warning("run timed out")
+        return {"error": "制限時間内に終わりませんでした(タイムアウト)"}
     except Exception as e:  # noqa: BLE001
         logger.exception("run failed")
         # 詳細はログに残し、利用者に見える文面には種類だけを出す

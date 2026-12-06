@@ -11,8 +11,9 @@ Strands Agents と `bedrock-agentcore` SDK を使い、モデルは Bedrock の 
 | `checker/service.py` | 1回の実行の流れ。`{"result"}` か `{"error"}` を返す |
 | `checker/payload.py` | ワーカーからの入力の検証。`s3_key` が `threads/{thread_id}/{file_id}` と一致するかを見る |
 | `checker/tools.py` | モデルに見せるツール。`file_id` が今回の添付にあるかを確かめ、`thread_id` を付けて Gateway を呼ぶ |
-| `checker/gateway.py` | Gateway(MCP)の `tools/call` を、SigV4(サービス名 `bedrock-agentcore`)で署名して送る |
-| `checker/interpreter.py` | `run_python`。Code Interpreter のセッションを 1 つ使い、回数を数え、最後に止める |
+| `checker/gateway.py` | Gateway(MCP)の `tools/call` を、SigV4(サービス名 `bedrock-agentcore`)で署名して送る。長い結果は、JSON の形を保って切り、`truncated` を立てる |
+| `checker/interpreter.py` | `run_python`。Code Interpreter のセッションを 1 つ使い、回数を数え、最後に止める。置けなかった添付は次の呼び出しでやり直し、それでも無いものは結果の `missing_files` に出す |
+| `checker/limits.py` | 1回の実行の上限。締め切り、ツールを呼べる回数、締め切りを過ぎたらモデルを呼ぶ前に止めるフック |
 | `checker/memory.py` | Memory のイベントの読み書き(`actorId` は `thread`、`sessionId` はスレッドの ID) |
 | `checker/prompt.py` | システムプロンプトと、モデルへの入力の組み立て |
 
@@ -27,9 +28,22 @@ uv run pytest      # テスト(AWS は呼ばない)
 環境変数: `MODEL_ID`、`MEMORY_ID`、`GATEWAY_URL`、`CODE_INTERPRETER_ID`、`FILES_BUCKET`、`LIMIT_CODE_RUNS`、`AWS_REGION`。
 任意: `GATEWAY_TARGET_NAME`(既定 `file-tools`)、`MCP_PROTOCOL_VERSION`(既定 `2025-11-25`)。
 
+## 1回の実行の上限
+
+| 環境変数 | 既定 | 内容 |
+|---|---|---|
+| `RUN_DEADLINE_SECONDS` | 270 | 実行の最初から測る締め切り。過ぎると、ツールは断り、次のモデルの呼び出しの前に止め、記憶には残さず、`{"error"}`(タイムアウト)を返す |
+| `LIMIT_TOOL_CALLS` | 15 | ツールの呼び出しの合計(3 種類を合わせて数える)。超えた呼び出しは断る |
+| `LIMIT_CODE_RUNS` | 5 | `run_python` だけの回数 |
+| `LIMIT_MODEL_TURNS` | 20 | モデルの呼び出しの回数(Strands の `limits={"turns": N}`)。達すると `{"error"}` を返す |
+
+実行の間で、プロセスの中に状態は持たない。過去のやりとりは Memory だけから読む。
+
 ## 添付ファイルの渡し方
 
-- PNG は、3.5 MB 以下で縦横 8000 px 以下なら、画像としてモデルにも渡す(Converse の上限は 3.75 MB)。
+- PNG は、3.5 MB 以下で縦横 8000 px 以下なら、画像としてモデルにも渡す(Converse の上限は 3.75 MB)。合計は 12 MB まで。
+- 渡す前に、PNG として復号できるかを確かめる(チャンクの長さと CRC、IEND、IDAT の zlib の展開)。壊れた PNG は渡さず、一覧の `image_note` でモデルに伝える。
+- 画像を付けた要求が Bedrock の ValidationException で断られたら、画像を付けずに 1 回だけやり直す。
 - PDF は、モデルに直接は渡さない。Claude Haiku 5.5 が Converse の `document` を受け付けるかを、公式ページで確認できなかったため。ツールで読む。
 - Code Interpreter には、最初の `run_python` のときに `writeFiles` で `<file_id>.pdf` / `<file_id>.png` として置く。
 
@@ -43,3 +57,5 @@ AWS には接続していない。次は、公式ページか SDK の定義を�
 - Code Interpreter の `writeFiles` に、10 MB のファイルを 1 回で渡せること
 - Memory の `ListEvents` が返す順番(時刻で並べ直している)
 - モデルの呼び出し(Haiku 5.5 の思考つきの応答と、ツールの併用)
+- 画像が原因の失敗が、ValidationException として返ること(やり直しの条件にしている)
+- モデルの呼び出しの最中に締め切りを過ぎた場合、その呼び出しは途中では止めない(終わった時点で止まる)

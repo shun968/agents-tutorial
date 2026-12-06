@@ -151,13 +151,13 @@ def test_tool_name_without_prefix_is_accepted(s3):
     assert handler.handler(dict(ARGS), make_context("get_file_info"))["type"] == "png"
 
 
-def make_encrypted_pdf(user_password):
+def make_encrypted_pdf(user_password, algorithm="RC4-128"):
     import io
 
     from pypdf import PdfReader, PdfWriter
 
     writer = PdfWriter(clone_from=PdfReader(io.BytesIO(make_pdf(["secret text"]))))
-    writer.encrypt(user_password=user_password, owner_password="owner", algorithm="RC4-128")
+    writer.encrypt(user_password=user_password, owner_password="owner", algorithm=algorithm)
     out = io.BytesIO()
     writer.write(out)
     return out.getvalue()
@@ -182,3 +182,43 @@ def test_encrypted_pdf_with_empty_password_is_readable(s3):
     s3.put(data)
     result = handler.handler(dict(ARGS), EXTRACT)
     assert "secret text" in result["pages"][0]["text"]
+
+
+@pytest.mark.parametrize("algorithm", ["AES-128", "AES-256"])
+def test_aes_encrypted_pdf_with_empty_password_is_readable(s3, algorithm):
+    data = make_encrypted_pdf("", algorithm)
+    s3.put(data)
+    info = handler.handler(dict(ARGS), make_context())
+    assert info["type"] == "pdf" and info["encrypted"] is True and info["page_count"] == 1
+
+    s3.put(data)
+    assert "secret text" in handler.handler(dict(ARGS), EXTRACT)["pages"][0]["text"]
+
+
+@pytest.mark.parametrize("algorithm", ["AES-128", "AES-256"])
+def test_aes_encrypted_pdf_with_password_is_reported_as_encrypted(s3, algorithm):
+    data = make_encrypted_pdf("pw", algorithm)
+    s3.put(data)
+    info = handler.handler(dict(ARGS), make_context())
+    assert info["type"] == "pdf" and info["encrypted"] is True and info["page_count"] is None
+    assert "error" not in info
+
+    s3.put(data)
+    result = handler.handler(dict(ARGS), EXTRACT)
+    assert "暗号化" in result["error"]
+
+
+def test_missing_crypto_library_is_reported_as_encrypted_not_unreadable(s3, monkeypatch):
+    from pypdf.errors import DependencyError
+
+    def no_crypto(*args, **kwargs):
+        raise DependencyError("cryptography>=3.1 is required for AES algorithm")
+
+    monkeypatch.setattr(handler, "PdfReader", no_crypto)
+    data = make_pdf(["x"])
+    s3.put(data)
+    info = handler.handler(dict(ARGS), make_context())
+    assert info["type"] == "pdf" and info["encrypted"] is True and "error" not in info
+
+    s3.put(data)
+    assert "暗号化" in handler.handler(dict(ARGS), EXTRACT)["error"]

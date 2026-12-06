@@ -99,3 +99,66 @@ def test_agent_loop_calls_gateway_only_for_attached_files(request_obj):
     # 2 回目の要求に、ツールの結果が入っている
     results = [b["toolResult"] for b in model.requests[1]["messages"][-1]["content"] if "toolResult" in b]
     assert len(results) == 2
+
+
+class LoopingModel(ScriptedModel):
+    """いつまでもツールを呼び続けるモデル。"""
+
+    async def stream(self, messages, tool_specs=None, system_prompt=None, **kwargs):
+        self.requests.append(1)
+        yield {"messageStart": {"role": "assistant"}}
+        yield {
+            "contentBlockStart": {
+                "contentBlockIndex": 0,
+                "start": {"toolUse": {"toolUseId": f"t{len(self.requests)}", "name": "get_file_info"}},
+            }
+        }
+        yield {"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"toolUse": {"input": json.dumps({"file_id": PDF})}}}}
+        yield {"contentBlockStop": {"contentBlockIndex": 0}}
+        yield {"messageStop": {"stopReason": "tool_use"}}
+        yield {"metadata": {"usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2}, "metrics": {"latencyMs": 1}}}
+
+
+def test_turn_limit_stops_a_looping_model(request_obj):
+    from checker.limits import ToolBudget
+
+    gateway, model = FakeGateway(), LoopingModel()
+    agent = Agent(
+        model=model,
+        tools=build_tools(FileToolbox(request_obj, gateway, "file-tools", budget=ToolBudget(2)), Runner()),
+        callback_handler=None,
+    )
+    result = agent("go", limits={"turns": 4})
+    assert result.stop_reason == "limit_turns"
+    assert len(model.requests) == 4
+    # ツールの上限(2 回)を超えた分は、Gateway に届かない
+    assert len(gateway.calls) == 2
+
+
+def test_deadline_hook_stops_before_the_next_model_call(request_obj):
+    import pytest
+
+    from checker.limits import Deadline, DeadlineHook, RunTimeout
+
+    now = [0.0]
+    deadline = Deadline(10, lambda: now[0])
+    gateway, model = FakeGateway(), LoopingModel()
+
+    class SlowGateway(FakeGateway):
+        def call_tool(self, name, arguments):
+            now[0] += 6.0  # ツール 1 回で 6 秒かかる
+            return super().call_tool(name, arguments)
+
+    gateway = SlowGateway()
+    agent = Agent(
+        model=model,
+        tools=build_tools(FileToolbox(request_obj, gateway, "file-tools", deadline), Runner()),
+        callback_handler=None,
+        hooks=[DeadlineHook(deadline)],
+    )
+    # Strands は、フックの例外を EventLoopException に包む(service.run_agent が RunTimeout に直す)
+    with pytest.raises(Exception) as raised:
+        agent("go", limits={"turns": 50})
+    assert isinstance(raised.value, RunTimeout) or isinstance(raised.value.__cause__, RunTimeout)
+    # 2 回目のツールのあと(12 秒)で、3 回目のモデルの呼び出しの前に止まる
+    assert len(model.requests) == 2 and len(gateway.calls) == 2

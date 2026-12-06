@@ -50,6 +50,42 @@ def _parse_body(content_type: str, raw: bytes) -> dict:
     return message
 
 
+TRUNCATION_NOTICE = "\n…(結果が長いため、ここで切った。JSON としては不完全)"
+
+
+def _clip_strings(value, budget: int):
+    """文字列の値を budget 文字までに切る。切ったかどうかも返す。"""
+    if isinstance(value, str):
+        return (value[:budget], True) if len(value) > budget else (value, False)
+    if isinstance(value, list):
+        pairs = [_clip_strings(v, budget) for v in value]
+        return [p[0] for p in pairs], any(p[1] for p in pairs)
+    if isinstance(value, dict):
+        pairs = {k: _clip_strings(v, budget) for k, v in value.items()}
+        return {k: p[0] for k, p in pairs.items()}, any(p[1] for p in pairs.values())
+    return value, False
+
+
+def fit_result(text: str, limit: int) -> str:
+    """ツールの結果を limit 文字に収める。JSON なら、形を保ったまま文字列の値を切り、truncated を立てる。"""
+    try:
+        data = json.loads(text)
+    except ValueError:
+        data = None
+    if isinstance(data, dict):
+        # \uXXXX の形で届いた日本語を戻す。これだけで収まることが多い
+        text = json.dumps(data, ensure_ascii=False)
+        budget = limit
+        while len(text) > limit and budget >= 100:
+            budget //= 2
+            clipped, _ = _clip_strings(data, budget)
+            clipped["truncated"] = True
+            text = json.dumps(clipped, ensure_ascii=False)
+    if len(text) > limit:
+        text = text[: limit - len(TRUNCATION_NOTICE)] + TRUNCATION_NOTICE
+    return text
+
+
 class GatewayClient:
     def __init__(self, url: str, region: str, credentials_provider, protocol_version: str, http_post=_http_post):
         if not url.startswith("https://"):
@@ -91,7 +127,7 @@ class GatewayClient:
 
         result = message.get("result") or {}
         texts = [c.get("text", "") for c in result.get("content", []) if isinstance(c, dict) and c.get("type") == "text"]
-        text = "\n".join(texts)[:MAX_RESULT_CHARS]
+        text = "\n".join(texts)
         if result.get("isError"):
             raise GatewayError(f"ツールが失敗した: {text[:500]}")
-        return text
+        return fit_result(text, MAX_RESULT_CHARS)

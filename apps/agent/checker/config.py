@@ -15,6 +15,9 @@ class Settings:
     code_interpreter_id: str
     files_bucket: str
     code_runs_limit: int
+    run_deadline_seconds: float = 270.0
+    tool_calls_limit: int = 15
+    model_turns_limit: int = 20
 
 
 def load_settings() -> Settings:
@@ -35,4 +38,9 @@ def load_settings() -> Settings:
         code_interpreter_id=need("CODE_INTERPRETER_ID"),
         files_bucket=need("FILES_BUCKET"),
         code_runs_limit=int(os.environ.get("LIMIT_CODE_RUNS") or "5"),
+        # ワーカーの打ち切り(5 分)より前に、こちらで切り上げる
+        run_deadline_seconds=float(os.environ.get("RUN_DEADLINE_SECONDS") or "270"),
+        # ツールの呼び出し(3 種類の合計)と、モデルの呼び出しの回数の上限
+        tool_calls_limit=int(os.environ.get("LIMIT_TOOL_CALLS") or "15"),
+        model_turns_limit=int(os.environ.get("LIMIT_MODEL_TURNS") or "20"),
     )

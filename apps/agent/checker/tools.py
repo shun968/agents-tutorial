@@ -8,6 +8,7 @@ import json
 
 from strands import tool
 
+from .limits import DEADLINE_MESSAGE, Deadline, ToolBudget
 from .gateway import GatewayClient
 from .interpreter import CodeRunner
 from .payload import RunRequest
@@ -24,22 +25,45 @@ def _is_page(value: object) -> bool:
 class FileToolbox:
     """ツールの中身。file_id がこの実行の添付に含まれるかを確かめてから、Gateway を呼ぶ。"""
 
-    def __init__(self, request: RunRequest, gateway: GatewayClient, target: str):
+    def __init__(
+        self,
+        request: RunRequest,
+        gateway: GatewayClient,
+        target: str,
+        deadline: Deadline | None = None,
+        budget: ToolBudget | None = None,
+    ):
         self._request = request
         self._gateway = gateway
         self._target = target
+        self._deadline = deadline
+        self._budget = budget
+
+    def _refusal(self) -> str | None:
+        """締め切りか回数の上限で断る場合の文面。呼べるなら None(1 回分を使う)。"""
+        if self._deadline is not None and self._deadline.expired():
+            return _error(DEADLINE_MESSAGE)
+        if self._budget is not None and not self._budget.take():
+            return _error(self._budget.message())
+        return None
 
     def _call(self, tool_name: str, file_id: str, extra: dict | None = None) -> str:
         arguments = {"thread_id": self._request.thread_id, "file_id": file_id, **(extra or {})}
         return self._gateway.call_tool(f"{self._target}___{tool_name}", arguments)
 
     def get_file_info(self, file_id: object) -> str:
+        refusal = self._refusal()
+        if refusal:
+            return refusal
         f = self._request.find_file(file_id)
         if f is None:
             return _error("この file_id は、今回の添付ファイルにない")
         return self._call("get_file_info", f.file_id)
 
     def extract_pdf_text(self, file_id: object, first_page: object = None, last_page: object = None) -> str:
+        refusal = self._refusal()
+        if refusal:
+            return refusal
         f = self._request.find_file(file_id)
         if f is None:
             return _error("この file_id は、今回の添付ファイルにない")

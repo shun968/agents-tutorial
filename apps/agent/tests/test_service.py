@@ -29,7 +29,8 @@ def png_bytes(width=2, height=3):
         return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
 
     ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
-    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IEND", b"")
+    raw = b"".join(b"\x00" + b"\x00" * (width * 3) for _ in range(height))
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
 
 
 class FakeAgentCore:
@@ -76,20 +77,23 @@ def no_real_model(monkeypatch):
     monkeypatch.setattr(service, "BedrockModel", lambda **kwargs: SimpleNamespace(**kwargs))
 
 
-def run(session, agent_call):
-    captured = {}
+def run(session, agent_call, **run_kwargs):
+    captured = {"contents": []}
 
     def factory(**kwargs):
         captured.update(kwargs)
 
-        def call(content):
+        def call(content, **call_kwargs):
             captured["content"] = content
+            captured["contents"].append(content)
+            captured["call_kwargs"] = call_kwargs
             return agent_call(kwargs)
 
         return call
 
     request = parse_payload(make_payload())
-    return service.run_agent(request, SETTINGS, session=session, agent_factory=factory), captured
+    text = service.run_agent(request, SETTINGS, session=session, agent_factory=factory, **run_kwargs)
+    return text, captured
 
 
 def test_run_agent_success():
@@ -157,3 +161,145 @@ def test_handle_wraps_result_and_errors(monkeypatch):
 def test_handle_reports_missing_env(monkeypatch):
     monkeypatch.delenv("MEMORY_ID", raising=False)
     assert set(service.handle(make_payload())) == {"error"}
+
+
+class Clock:
+    def __init__(self):
+        self.now = 0.0
+
+    def __call__(self):
+        return self.now
+
+
+def tools_by_name(kwargs):
+    return {t.tool_name: t for t in kwargs["tools"]}
+
+
+def test_deadline_refuses_tools_skips_memory_and_raises_timeout():
+    from checker.limits import Deadline, RunTimeout
+
+    session, clock = FakeSession(), Clock()
+    outputs = []
+
+    def agent_call(kwargs):
+        tools = tools_by_name(kwargs)
+        clock.now = 300.0  # 締め切り(270 秒)を過ぎた
+        outputs.append(tools["run_python"](code="1"))
+        outputs.append(tools["get_file_info"](file_id=PDF))
+        outputs.append(tools["extract_pdf_text"](file_id=PDF))
+        return SimpleNamespace(stop_reason="end_turn", message={"content": [{"text": "途中の結果"}]})
+
+    with pytest.raises(RunTimeout):
+        run(session, agent_call, deadline=Deadline(270, clock))
+    assert all("制限時間" in o for o in outputs)
+    assert session.agentcore.created == []
+    assert session.agentcore.stopped == []  # セッションは始まっていない
+
+
+def test_handle_returns_timeout_error(monkeypatch):
+    from checker.limits import RunTimeout
+
+    for name in ["MEMORY_ID", "GATEWAY_URL", "CODE_INTERPRETER_ID", "FILES_BUCKET"]:
+        monkeypatch.setenv(name, "https://gw.example.com/mcp" if name == "GATEWAY_URL" else "x")
+
+    def timeout(request, settings):
+        raise RunTimeout("deadline exceeded")
+
+    monkeypatch.setattr(service, "run_agent", timeout)
+    result = service.handle(make_payload())
+    assert set(result) == {"error"} and "タイムアウト" in result["error"]
+
+    def limit(request, settings):
+        raise service.RunLimitReached("limit_turns")
+
+    monkeypatch.setattr(service, "run_agent", limit)
+    assert set(service.handle(make_payload())) == {"error"}
+
+
+def test_settings_read_limits_from_env(monkeypatch):
+    from checker.config import load_settings
+
+    for name in ["MEMORY_ID", "GATEWAY_URL", "CODE_INTERPRETER_ID", "FILES_BUCKET"]:
+        monkeypatch.setenv(name, "x")
+    assert (load_settings().run_deadline_seconds, load_settings().tool_calls_limit) == (270.0, 15)
+    monkeypatch.setenv("RUN_DEADLINE_SECONDS", "30")
+    monkeypatch.setenv("LIMIT_TOOL_CALLS", "4")
+    monkeypatch.setenv("LIMIT_MODEL_TURNS", "6")
+    settings = load_settings()
+    assert (settings.run_deadline_seconds, settings.tool_calls_limit, settings.model_turns_limit) == (30.0, 4, 6)
+
+
+def test_turn_limit_is_passed_and_limit_stop_is_an_error():
+    session = FakeSession()
+    with pytest.raises(service.RunLimitReached):
+        run(session, lambda kwargs: SimpleNamespace(stop_reason="limit_turns", message={"content": []}))
+    assert session.agentcore.created == []
+
+    _, captured = run(session, lambda kwargs: SimpleNamespace(stop_reason="end_turn", message={"content": [{"text": "ok"}]}))
+    assert captured["call_kwargs"] == {"limits": {"turns": 20}}
+
+
+def validation_error():
+    from botocore.exceptions import ClientError
+
+    return ClientError({"Error": {"Code": "ValidationException", "Message": "Could not process image"}}, "ConverseStream")
+
+
+def test_retries_once_without_images_on_validation_error():
+    session = FakeSession()
+    attempts = []
+
+    def agent_call(kwargs):
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise RuntimeError("wrapped") from validation_error()
+        return SimpleNamespace(stop_reason="end_turn", message={"content": [{"text": "画像なしの結果"}]})
+
+    text, captured = run(session, agent_call)
+    assert text == "画像なしの結果" and len(attempts) == 2
+    assert any("image" in b for b in captured["contents"][0])
+    assert not any("image" in b for b in captured["contents"][1])
+    assert '"image_attached": false' in captured["contents"][1][0]["text"]
+
+
+def test_no_retry_for_other_errors_or_second_failure():
+    session = FakeSession()
+    attempts = []
+
+    def other(kwargs):
+        attempts.append(1)
+        raise RuntimeError("throttled")
+
+    with pytest.raises(RuntimeError):
+        run(session, other)
+    assert len(attempts) == 1
+
+    def always_invalid(kwargs):
+        attempts.append(1)
+        raise validation_error()
+
+    attempts.clear()
+    with pytest.raises(Exception):
+        run(session, always_invalid)
+    assert len(attempts) == 2
+
+
+def test_failure_after_deadline_is_reported_as_timeout():
+    from checker.limits import Deadline, RunTimeout
+
+    session, clock = FakeSession(), Clock()
+
+    def agent_call(kwargs):
+        clock.now = 300.0
+        raise RuntimeError("wrapped hook error")
+
+    with pytest.raises(RunTimeout):
+        run(session, agent_call, deadline=Deadline(270, clock))
+    assert session.agentcore.created == []
+
+
+def test_agent_gets_deadline_hook():
+    from checker.limits import DeadlineHook
+
+    _, captured = run(FakeSession(), lambda kwargs: SimpleNamespace(stop_reason="end_turn", message={"content": [{"text": "ok"}]}))
+    assert isinstance(captured["hooks"][0], DeadlineHook)

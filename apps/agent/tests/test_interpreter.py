@@ -9,14 +9,27 @@ from .conftest import PDF, PNG, THREAD
 class FakeS3:
     def __init__(self):
         self.keys = []
+        self.fail_keys = set()
 
     def get_object(self, Bucket, Key):
         self.keys.append((Bucket, Key))
+        if Key in self.fail_keys:
+            raise RuntimeError("s3 error")
         return {"Body": io.BytesIO(b"data-" + Key.encode())}
+
+
+class FailingStream:
+    """botocore は、ストリームの中のエラーを、読み取りの際に例外にする。"""
+
+    def __iter__(self):
+        from botocore.exceptions import EventStreamError
+
+        raise EventStreamError({"Error": {"Code": "ValidationException", "Message": "bad"}}, "InvokeCodeInterpreter")
 
 
 class FakeInterpreter:
     def __init__(self, fail_execute=False):
+        self.fail_writes = 0
         self.started = []
         self.stopped = []
         self.invocations = []
@@ -30,7 +43,7 @@ class FakeInterpreter:
         self.invocations.append(kwargs)
         if kwargs["name"] == "executeCode":
             if self.fail_execute:
-                return {"stream": [{"validationException": {"message": "bad"}}]}
+                return {"stream": FailingStream()}
             return {
                 "stream": [
                     {
@@ -42,6 +55,9 @@ class FakeInterpreter:
                     }
                 ]
             }
+        if self.fail_writes > 0:
+            self.fail_writes -= 1
+            return {"stream": [{"result": {"content": [{"type": "text", "text": "disk full"}], "isError": True}}]}
         return {"stream": [{"result": {"content": [], "isError": False}}]}
 
     def stop_code_interpreter_session(self, **kwargs):
@@ -92,3 +108,49 @@ def test_close_stops_session_once(request_obj):
     runner.close()
     runner.close()
     assert client.stopped == [{"codeInterpreterIdentifier": "ci-1", "sessionId": "session-1"}]
+
+
+def writes(client):
+    return [i["arguments"]["content"][0]["path"] for i in client.invocations if i["name"] == "writeFiles"]
+
+
+def test_failed_upload_is_reported_and_retried_on_next_call(request_obj):
+    runner, client, s3 = make(request_obj, limit=5)
+    client.fail_writes = 1  # 1 つ目(PDF)の書き込みだけ失敗する
+
+    first = json.loads(runner.run("1"))
+    assert first["missing_files"] == [f"{PDF}.pdf"] and "note" in first
+    assert first["stdout"] == "out"  # コードは実行される
+
+    second = json.loads(runner.run("2"))
+    assert "missing_files" not in second
+    # PDF は 2 回試し、PNG は 1 回だけ。セッションは 1 つ
+    assert writes(client) == [f"{PDF}.pdf", f"{PNG}.png", f"{PDF}.pdf"]
+    assert len(client.started) == 1
+
+    runner.run("3")
+    assert len(writes(client)) == 3
+
+
+def test_file_that_never_uploads_is_named_every_time(request_obj):
+    runner, client, s3 = make(request_obj, limit=5)
+    s3.fail_keys.add(f"threads/{THREAD}/{PNG}")
+    for _ in range(2):
+        assert json.loads(runner.run("1"))["missing_files"] == [f"{PNG}.png"]
+    assert writes(client) == [f"{PDF}.pdf"]
+
+
+def test_deadline_and_tool_budget_refuse_runs(request_obj):
+    from checker.limits import Deadline, ToolBudget
+
+    now = [0.0]
+    client, s3 = FakeInterpreter(), FakeS3()
+    budget = ToolBudget(1)
+    runner = CodeRunner(client, s3, "ci-1", "bucket", request_obj, 5, Deadline(10, lambda: now[0]), budget)
+    assert "stdout" in json.loads(runner.run("1"))
+    assert "error" in json.loads(runner.run("2"))  # ツール全体の上限
+    assert budget.used == 1 and runner.calls == 1
+
+    now[0] = 11.0
+    assert "制限時間" in json.loads(runner.run("3"))["error"]
+    assert len([i for i in client.invocations if i["name"] == "executeCode"]) == 1
