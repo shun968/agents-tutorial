@@ -28,6 +28,13 @@ RUN rm -f /etc/sudoers.d/vscode /etc/sudoers.d/nopasswd
 RUN mkdir -p /home/vscode/.claude /home/vscode/.codex /home/vscode/.config/gh \
     && chown -R vscode:vscode /home/vscode/.claude /home/vscode/.codex /home/vscode/.config
 
+# コンテナ専用の作業用リポジトリ(named volume)のマウント先。ホストの作業ツリーは
+# コンテナに渡さず、起動時に seed-repo.sh が初回だけホストのリポジトリを clone する
+RUN mkdir -p /workspaces/agents-tutorial \
+    && chown vscode:vscode /workspaces/agents-tutorial
+COPY seed-repo.sh /usr/local/bin/seed-repo
+RUN chmod 755 /usr/local/bin/seed-repo
+
 # Codex CLI。バージョンを固定し、公式リリースのチェックサムで検証して入れる。
 # ~/.codex は volume で隠れるため /opt に置く(root 所有なので自己更新はされない)
 ARG CODEX_VERSION=0.174.0
