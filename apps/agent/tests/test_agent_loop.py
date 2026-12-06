@@ -167,7 +167,7 @@ def test_deadline_hook_stops_before_the_next_model_call(request_obj):
 
 
 def test_total_token_limit_stops_a_looping_model(request_obj):
-    from checker.service import _tokens_used
+    from checker.service import RunUsage
 
     gateway, model = FakeGateway(), LoopingModel()
     agent = Agent(
@@ -179,4 +179,6 @@ def test_total_token_limit_stops_a_looping_model(request_obj):
     result = agent("go", limits={"turns": 50, "total_tokens": 6})
     assert result.stop_reason == "limit_total_tokens"
     assert len(model.requests) == 3
-    assert _tokens_used(agent) == 6
+    usage = RunUsage()
+    usage.add_from(agent)
+    assert usage.total_tokens == 6
