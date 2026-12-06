@@ -32,6 +32,7 @@ const config: Config = {
     PRICE_OUTPUT_PER_MTOK_USD: '0.55',
     COST_PER_RUN_OVERHEAD_USD: '0.005',
     COST_RESERVE_PER_RUN_USD: '0.05',
+    LIMIT_USER_COST_SHARE: '0.5',
   }),
 };
 
@@ -290,11 +291,12 @@ describe('スレッドとファイルの上限', () => {
 });
 
 describe('月の費用の上限', () => {
-  interface UsageRow { created_at: Date; input_tokens: number | null; output_tokens: number | null }
+  interface UsageRow { user_sub: string; created_at: Date; input_tokens: number | null; output_tokens: number | null }
   // DB の集計と同じ計算を、行の一覧に対して行う
   const withUsage = (rows: UsageRow[]): Handler => (sql, params) => {
     if (sql.includes('AS recorded')) {
-      const month = rows.filter((r) => r.created_at >= (params[0] as Date));
+      const mine = sql.includes('AND user_sub = $2');
+      const month = rows.filter((r) => r.created_at >= (params[0] as Date) && (!mine || r.user_sub === params[1]));
       const rec = month.filter((r) => r.input_tokens !== null && r.output_tokens !== null);
       return [{
         runs: String(month.length),
@@ -306,15 +308,18 @@ describe('月の費用の上限', () => {
     if (sql.startsWith('INSERT INTO app.runs')) return [{ id: params[0], status: 'queued', created_at: NOW }];
     return base(sql, params);
   };
-  const unrecorded = (n: number, at = NOW): UsageRow[] =>
-    Array.from({ length: n }, () => ({ created_at: at, input_tokens: null, output_tokens: null }));
+  // 記録のない行(1 件 0.05 ドル)。既定では、ほかの利用者の分
+  const unrecorded = (n: number, user_sub = 'other', at = NOW): UsageRow[] =>
+    Array.from({ length: n }, () => ({ user_sub, created_at: at, input_tokens: null, output_tokens: null }));
   const post = (s: ReturnType<typeof setup>) => s.call('POST', `/threads/${THREAD}/runs`, owner, { instruction: 'x' });
-  // 月の件数の上限(300)に先に掛からないようにする
-  const roomy: Config = { ...config, limits: { ...config.limits, monthlyRunsTotal: 100000 } };
+  const me = async (s: ReturnType<typeof setup>) => (await (await s.call('GET', '/me', owner)).json()).usage;
+  // 月と1日の件数の上限に、先に掛からないようにする
+  const roomy: Config = { ...config, limits: { ...config.limits, monthlyRunsTotal: 100000, dailyRunsPerUser: 100000 } };
 
   it('この指示の見込みを足して、ちょうど上限なら受け付ける(記録のない 139 件 x 0.05 + 0.05 = 7.00)', async () => {
     const s = setup(withUsage(unrecorded(139)), roomy);
     expect((await post(s)).status).toBe(202);
+    expect((await me(s)).monthlyCostStopped).toBe(false);
   });
 
   it('上限を超えるなら 429。実行も利用量も足さず、キューにも入れない', async () => {
@@ -329,23 +334,32 @@ describe('月の費用の上限', () => {
     expect(s.deps.aws.enqueueRun).not.toHaveBeenCalled();
   });
 
+  it('/me の知らせは、指示の受け付けと同じ判定(断られるときに、ちょうど true)', async () => {
+    for (const n of [0, 138, 139, 140, 141]) {
+      const s = setup(withUsage(unrecorded(n)), roomy);
+      const refused = (await post(s)).status === 429;
+      expect([n, (await me(s)).monthlyCostStopped]).toEqual([n, refused]);
+    }
+  });
+
   it('記録のある実行は、トークン数で数える', async () => {
     // 1 件で、入力 6,000 万トークン = 6.60 ドル + 0.005。見込みを足して 6.655 ドル
-    const under = setup(withUsage([{ created_at: NOW, input_tokens: 60_000_000, output_tokens: 0 }]), roomy);
+    const under = setup(withUsage([{ user_sub: 'other', created_at: NOW, input_tokens: 60_000_000, output_tokens: 0 }]), roomy);
     expect((await post(under)).status).toBe(202);
     // 入力 6,400 万トークン = 7.04 ドル
-    const over = setup(withUsage([{ created_at: NOW, input_tokens: 64_000_000, output_tokens: 0 }]), roomy);
+    const over = setup(withUsage([{ user_sub: 'other', created_at: NOW, input_tokens: 64_000_000, output_tokens: 0 }]), roomy);
     expect((await (await post(over)).json()).error).toBe('limit_monthly_cost');
   });
 
   it('日本時間で先月の分は数えない。月が変わると再開する', async () => {
     // NOW は日本時間の 12/6。日本時間の 11/30 23:59 までは先月、12/1 0:00 からは今月
-    const lastMonth = setup(withUsage(unrecorded(500, new Date('2026-11-30T14:59:59Z'))), roomy);
+    const lastMonth = setup(withUsage(unrecorded(500, 'owner', new Date('2026-11-30T14:59:59Z'))), roomy);
     expect((await post(lastMonth)).status).toBe(202);
-    const thisMonth = setup(withUsage(unrecorded(500, new Date('2026-11-30T15:00:00Z'))), roomy);
+    const thisMonth = setup(withUsage(unrecorded(500, 'other', new Date('2026-11-30T15:00:00Z'))), roomy);
     expect((await post(thisMonth)).status).toBe(429);
-    const aggregate = lastMonth.log.find((l) => l.sql.includes('AS recorded'));
-    expect((aggregate?.params[0] as Date).toISOString()).toBe('2026-11-30T15:00:00.000Z');
+    const aggregates = lastMonth.log.filter((l) => l.sql.includes('AS recorded'));
+    expect(aggregates).toHaveLength(2);
+    expect(aggregates.map((l) => (l.params[0] as Date).toISOString())).toEqual(['2026-11-30T15:00:00.000Z', '2026-11-30T15:00:00.000Z']);
   });
 
   it('月のロックの行に書き込んだあとで、見積もる', async () => {
@@ -357,18 +371,57 @@ describe('月の費用の上限', () => {
     expect(aggregate).toBeGreaterThan(lock);
   });
 
+  describe('1人が使える分(全体の上限 7 ドル × 0.5 = 3.50 ドル)', () => {
+    it('本人の分が、ちょうど上限なら受け付ける(69 件 x 0.05 + 0.05 = 3.50)', async () => {
+      const s = setup(withUsage(unrecorded(69, 'owner')), roomy);
+      expect((await post(s)).status).toBe(202);
+      expect(await me(s)).toMatchObject({ monthlyCostStopped: false, userCostStopped: false });
+    });
+
+    it('超えるなら 429 limit_user_monthly_cost。全体は止まっていない', async () => {
+      const s = setup(withUsage(unrecorded(70, 'owner')), roomy);
+      const res = await post(s);
+      expect(res.status).toBe(429);
+      expect(await res.json()).toEqual({
+        error: 'limit_user_monthly_cost',
+        message: '今月、あなたが使える費用の上限に達しました。来月になると再開します。',
+      });
+      expect(s.log.some((l) => l.sql.startsWith('INSERT'))).toBe(false);
+      expect(s.deps.aws.enqueueRun).not.toHaveBeenCalled();
+      expect(await me(s)).toMatchObject({ monthlyCostStopped: false, userCostStopped: true });
+    });
+
+    it('ほかの人の分は、本人の分に数えない', async () => {
+      // ほかの人が 100 件(5.00 ドル)、本人は 0 件
+      const s = setup(withUsage(unrecorded(100, 'other')), roomy);
+      expect((await post(s)).status).toBe(202);
+      expect(await me(s)).toMatchObject({ monthlyCostStopped: false, userCostStopped: false });
+      const mine = s.log.filter((l) => l.sql.includes('AND user_sub = $2') && l.sql.includes('AS recorded'));
+      expect(mine.every((l) => l.params[1] === 'owner')).toBe(true);
+    });
+
+    it('両方を超えるときは、全体の上限を先に返す', async () => {
+      const s = setup(withUsage([...unrecorded(70, 'owner'), ...unrecorded(70, 'other')]), roomy);
+      expect((await (await post(s)).json()).error).toBe('limit_monthly_cost');
+      expect(await me(s)).toMatchObject({ monthlyCostStopped: true, userCostStopped: true });
+    });
+
+    it('本人の分も、日本時間の月で区切る', async () => {
+      const s = setup(withUsage(unrecorded(500, 'owner', new Date('2026-11-30T14:59:59Z'))), roomy);
+      expect((await me(s)).userCostStopped).toBe(false);
+    });
+  });
+
   it('環境変数が正しくなければ、新しい指示を断る。見ることはできる', async () => {
     const s = setup(withUsage([]), { ...roomy, cost: null });
     expect((await (await post(s)).json()).error).toBe('limit_monthly_cost');
     expect((await s.call('GET', `/threads/${THREAD}`, owner)).status).toBe(200);
-    expect((await (await s.call('GET', '/me', owner)).json()).usage.monthlyCostStopped).toBe(true);
+    expect(await me(s)).toMatchObject({ monthlyCostStopped: true, userCostStopped: true });
   });
 
   it('/me は、止まっているかどうかだけを返す(金額は返さない)', async () => {
-    const running = await (await setup(withUsage(unrecorded(139)), roomy).call('GET', '/me', owner)).json();
-    expect(running.usage).toEqual({ runsToday: 0, dailyLimit: 10, threads: 0, threadLimit: 20, monthlyCostStopped: false });
-    const stopped = await (await setup(withUsage(unrecorded(140)), roomy).call('GET', '/me', owner)).json();
-    expect(stopped.usage.monthlyCostStopped).toBe(true);
+    const s = setup(withUsage(unrecorded(10)), roomy);
+    expect(await me(s)).toEqual({ runsToday: 0, dailyLimit: 100000, threads: 0, threadLimit: 20, monthlyCostStopped: false, userCostStopped: false });
   });
 });
 

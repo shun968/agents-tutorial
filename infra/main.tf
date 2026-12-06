@@ -64,6 +64,9 @@ resource "aws_iam_role" "lambda" {
 
   name               = "${var.name}-${each.key}"
   assume_role_policy = data.aws_iam_policy_document.lambda_assume.json
+
+  # AWS Budgets が付けた拒否のポリシー(budgets.tf)が残っていても、消せるようにする
+  force_detach_policies = true
 }
 
 resource "aws_cloudwatch_log_group" "lambda" {

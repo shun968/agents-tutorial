@@ -208,6 +208,9 @@ resource "aws_iam_role_policy" "tools" {
 resource "aws_iam_role" "runtime" {
   name               = "${var.name}-runtime"
   assume_role_policy = data.aws_iam_policy_document.agentcore_assume.json
+
+  # AWS Budgets が付けた拒否のポリシー(budgets.tf)が残っていても、消せるようにする
+  force_detach_policies = true
 }
 
 data "aws_iam_policy_document" "runtime" {

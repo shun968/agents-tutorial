@@ -51,6 +51,8 @@ export type Me = {
     threadLimit: number;
     // 今月の費用の見積もりが上限に達し、新しい指示を止めている。古い API では付かないので、ないときは false として扱う
     monthlyCostStopped?: boolean;
+    // この利用者が今月使える費用の上限に達し、この利用者の新しい指示を止めている。ないときは false として扱う
+    userCostStopped?: boolean;
   };
 };
 

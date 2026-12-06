@@ -4,8 +4,9 @@ import { ApiError, describeError, NetworkError } from '../api/errors';
 import type { FileItem, Me, Run, RunStatus, ThreadDetail } from '../api/types';
 import { formatBytes, formatDateTime } from '../format';
 import {
+  costStop,
   detectContentType,
-  isCostStopped,
+  isCostStopCode,
   MAX_FILES_PER_THREAD,
   MAX_INSTRUCTION_LENGTH,
   MAX_RUNS_PER_THREAD,
@@ -110,7 +111,8 @@ export function ThreadPage(props: { threadId: string; me: Me; onUsageChanged: ()
   const runsFull = runs.length >= MAX_RUNS_PER_THREAD;
   const filesFull = files.length >= MAX_FILES_PER_THREAD;
   // 費用の上限で止まっている間は、送信だけを止める(見る、ファイル、共有、削除はそのまま)
-  const costStopped = isCostStopped(me);
+  const stop = costStop(me);
+  const costStopped = stop !== null;
 
   const send = async (e: FormEvent) => {
     e.preventDefault();
@@ -129,7 +131,7 @@ export function ThreadPage(props: { threadId: string; me: Me; onUsageChanged: ()
       if (!alive.current) return;
       setError(describeError(err));
       // 費用の上限で断られたときは、/me を読み直して、案内と送信の停止に切り替える
-      if (err instanceof ApiError && err.code === 'limit_monthly_cost') onUsageChanged();
+      if (err instanceof ApiError && isCostStopCode(err.code)) onUsageChanged();
       // サーバー側で受け付けられていた場合に備えて、実行と回数を読み直す(エラーの表示は残す)
       await load(true);
     } finally {
@@ -240,7 +242,7 @@ export function ThreadPage(props: { threadId: string; me: Me; onUsageChanged: ()
         </div>
       </div>
 
-      {costStopped && <CostStoppedBanner />}
+      <CostStoppedBanner kind={stop} />
 
       {error && (
         <p role="alert" className="error">
@@ -280,8 +282,10 @@ export function ThreadPage(props: { threadId: string; me: Me; onUsageChanged: ()
             />
             <div className="form-foot">
               <span id="instruction-help" className="hint">
-                {costStopped
+                {stop === 'global'
                   ? '今月の費用の上限に達したため、送信できません。来月になると再開します。'
+                  : stop === 'user'
+                  ? '今月、あなたが使える費用の上限に達したため、送信できません。来月になると再開します。'
                   : runsFull
                   ? 'このスレッドの指示は上限に達しました。続きは新しいスレッドで行ってください。'
                   : `${instruction.length} / ${MAX_INSTRUCTION_LENGTH} 文字。結果は、実行が終わるとここに表示されます。`}

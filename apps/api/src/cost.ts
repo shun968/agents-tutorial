@@ -10,6 +10,8 @@ export interface CostConfig {
   outputMicroUsdPerMtok: bigint;
   overheadMicroUsd: bigint;
   reserveMicroUsd: bigint;
+  // 1人が使える割合(0〜1)を、100 万分の 1 単位にしたもの
+  userShareMicro: bigint;
 }
 
 const MICRO_TO_PICO = 1_000_000n;
@@ -30,8 +32,11 @@ export function loadCostConfig(env: Record<string, string | undefined>): CostCon
     outputMicroUsdPerMtok: parseUsdToMicro(env.PRICE_OUTPUT_PER_MTOK_USD),
     overheadMicroUsd: parseUsdToMicro(env.COST_PER_RUN_OVERHEAD_USD),
     reserveMicroUsd: parseUsdToMicro(env.COST_RESERVE_PER_RUN_USD),
+    userShareMicro: parseUsdToMicro(env.LIMIT_USER_COST_SHARE),
   };
   for (const value of Object.values(values)) if (value === null) return null;
+  // 割合は 0 から 1 まで
+  if (values.userShareMicro! > 1_000_000n) return null;
   return values as CostConfig;
 }
 
@@ -56,29 +61,32 @@ export function estimateMonthPico(usage: MonthUsage, cost: CostConfig, extraRese
   );
 }
 
-// 新しい指示を受け付けると上限を超えるか(新しい指示の見込みの額を足して、上限より大きいか)。
-// 設定が読めなければ、受け付けない
+// 新しい指示を受け付けると、全体の上限を超えるか(新しい指示の見込みの額を足して、上限より大きいか)。
+// 指示の受け付けと、画面への知らせ(/me)の両方が、これを使う。設定が読めなければ、受け付けない
 export function wouldExceedMonthlyCost(usage: MonthUsage, cost: CostConfig | null): boolean {
   if (!cost) return true;
   return estimateMonthPico(usage, cost, 1n) > cost.limitMicroUsd * MICRO_TO_PICO;
 }
 
-// いまの見積もりが、すでに上限以上か(画面に知らせるためのもの)
-export function isMonthlyCostStopped(usage: MonthUsage, cost: CostConfig | null): boolean {
+// 新しい指示を受け付けると、送る本人の分が、1人が使える額(全体の上限 × 割合)を超えるか。
+// usage は、本人の行だけの集計。1人で全体を止められないようにする
+export function wouldExceedUserCost(userUsage: MonthUsage, cost: CostConfig | null): boolean {
   if (!cost) return true;
-  return estimateMonthPico(usage, cost) >= cost.limitMicroUsd * MICRO_TO_PICO;
+  // 10^-6 ドル × 100 万分の 1 = 10^-12 ドル
+  return estimateMonthPico(userUsage, cost, 1n) > cost.limitMicroUsd * cost.userShareMicro;
 }
 
-// 今月(monthStart 以降)の集計を読む。合計は numeric で返るので、文字列で受けて BigInt にする
-export async function readMonthUsage(q: Queryable, monthStart: Date): Promise<MonthUsage> {
+// 今月(monthStart 以降)の集計を読む。userSub を渡すと、その利用者の行だけ。
+// 合計は numeric で返るので、文字列で受けて BigInt にする
+export async function readMonthUsage(q: Queryable, monthStart: Date, userSub?: string): Promise<MonthUsage> {
   const res = await q.query(
     `SELECT count(*)::text AS runs,
             coalesce(sum(CASE WHEN input_tokens IS NOT NULL AND output_tokens IS NOT NULL THEN 1 ELSE 0 END), 0)::text AS recorded,
             coalesce(sum(CASE WHEN input_tokens IS NOT NULL AND output_tokens IS NOT NULL THEN input_tokens ELSE 0 END), 0)::text AS input_tokens,
             coalesce(sum(CASE WHEN input_tokens IS NOT NULL AND output_tokens IS NOT NULL THEN output_tokens ELSE 0 END), 0)::text AS output_tokens
        FROM app.usage_runs
-      WHERE created_at >= $1`,
-    [monthStart],
+      WHERE created_at >= $1${userSub === undefined ? '' : ' AND user_sub = $2'}`,
+    userSub === undefined ? [monthStart] : [monthStart, userSub],
   );
   const row = res.rows[0] ?? {};
   const big = (value: unknown) => BigInt(String(value ?? '0').split('.')[0]!);

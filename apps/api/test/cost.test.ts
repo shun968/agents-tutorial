@@ -1,11 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import {
   estimateMonthPico,
-  isMonthlyCostStopped,
   loadCostConfig,
   parseUsdToMicro,
   readMonthUsage,
   wouldExceedMonthlyCost,
+  wouldExceedUserCost,
   type MonthUsage,
 } from '../src/cost';
 
@@ -15,6 +15,7 @@ const env = {
   PRICE_OUTPUT_PER_MTOK_USD: '0.55',
   COST_PER_RUN_OVERHEAD_USD: '0.005',
   COST_RESERVE_PER_RUN_USD: '0.05',
+  LIMIT_USER_COST_SHARE: '0.5',
 };
 const cost = loadCostConfig(env)!;
 const usage = (u: Partial<MonthUsage>): MonthUsage => ({ runs: 0n, recorded: 0n, inputTokens: 0n, outputTokens: 0n, ...u });
@@ -44,6 +45,7 @@ describe('loadCostConfig', () => {
       outputMicroUsdPerMtok: 550_000n,
       overheadMicroUsd: 5_000n,
       reserveMicroUsd: 50_000n,
+      userShareMicro: 500_000n,
     });
   });
   it('1つでも欠けているか、正しくなければ null(停止として扱う)', () => {
@@ -53,7 +55,14 @@ describe('loadCostConfig', () => {
       expect(loadCostConfig({ ...env, [name]: '-0.1' })).toBeNull();
     }
     expect(wouldExceedMonthlyCost(usage({}), null)).toBe(true);
-    expect(isMonthlyCostStopped(usage({}), null)).toBe(true);
+    expect(wouldExceedUserCost(usage({}), null)).toBe(true);
+  });
+  it('1人が使える割合は 0 から 1 まで', () => {
+    expect(loadCostConfig({ ...env, LIMIT_USER_COST_SHARE: '1' })?.userShareMicro).toBe(1_000_000n);
+    expect(loadCostConfig({ ...env, LIMIT_USER_COST_SHARE: '0' })?.userShareMicro).toBe(0n);
+    for (const bad of ['1.000001', '2', '-0.5', '50%', '']) {
+      expect([bad, loadCostConfig({ ...env, LIMIT_USER_COST_SHARE: bad })]).toEqual([bad, null]);
+    }
   });
 });
 
@@ -81,10 +90,18 @@ describe('月の見積もり', () => {
     expect(estimateMonthPico(exact, cost, 1n)).toBe(7n * USD);
     expect(wouldExceedMonthlyCost({ ...exact, recorded: 0n, inputTokens: 1n }, { ...cost, inputMicroUsdPerMtok: 1n })).toBe(true);
   });
-  it('画面への知らせ: いまの見積もりが上限以上なら、止まっている', () => {
-    expect(isMonthlyCostStopped(usage({ runs: 139n }), cost)).toBe(false);
-    expect(isMonthlyCostStopped(usage({ runs: 140n }), cost)).toBe(true);
-    expect(isMonthlyCostStopped(usage({ runs: 141n }), cost)).toBe(true);
+  it('1人の分の境目: 全体の上限 × 割合(7 x 0.5 = 3.50)。ちょうどなら受け付け、超えるなら断る', () => {
+    // 本人の記録なし 69 件 = 3.45 ドル。新しい指示で 3.50 ドル
+    expect(estimateMonthPico(usage({ runs: 69n }), cost, 1n)).toBe(3_500_000_000_000n);
+    expect(wouldExceedUserCost(usage({ runs: 69n }), cost)).toBe(false);
+    // 70 件 = 3.50 ドル。新しい指示で 3.55 ドル
+    expect(wouldExceedUserCost(usage({ runs: 70n }), cost)).toBe(true);
+    // 割合が 1 なら、全体の上限と同じ
+    const whole = { ...cost, userShareMicro: 1_000_000n };
+    expect(wouldExceedUserCost(usage({ runs: 139n }), whole)).toBe(false);
+    expect(wouldExceedUserCost(usage({ runs: 140n }), whole)).toBe(true);
+    // 割合が 0 なら、誰も送れない
+    expect(wouldExceedUserCost(usage({}), { ...cost, userShareMicro: 0n })).toBe(true);
   });
 });
 
@@ -100,5 +117,20 @@ describe('readMonthUsage', () => {
     };
     expect(await readMonthUsage(q, monthStart)).toEqual({ runs: 12n, recorded: 10n, inputTokens: 9007199254740993n, outputTokens: 5000n });
     expect(seen).toEqual([monthStart]);
+  });
+  it('利用者を渡すと、その人の行だけを集計する', async () => {
+    const monthStart = new Date('2026-11-30T15:00:00Z');
+    const calls: { sql: string; params: unknown[] }[] = [];
+    const q = {
+      async query(sql: string, params: unknown[] = []) {
+        calls.push({ sql, params });
+        return { rows: [{}], rowCount: 1 };
+      },
+    };
+    expect(await readMonthUsage(q, monthStart, 'u1')).toEqual({ runs: 0n, recorded: 0n, inputTokens: 0n, outputTokens: 0n });
+    await readMonthUsage(q, monthStart);
+    expect(calls[0]!.sql).toContain('WHERE created_at >= $1 AND user_sub = $2');
+    expect(calls[0]!.params).toEqual([monthStart, 'u1']);
+    expect(calls[1]!.sql).not.toContain('user_sub =');
   });
 });

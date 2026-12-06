@@ -68,7 +68,7 @@ export const handler = async (event: WorkerEvent, context?: { getRemainingTimeIn
       const outcome = await processRun(
         {
           db,
-          invoke: (request) => invokeAgent(runtime, config.agentRuntimeArn, request, timeoutMs),
+          invoke: (request) => invokeAgent(runtime, config.agentRuntimeArn, request, timeoutMs, config.maxReportedTokens),
           stopSession: (runId) => stopSession(agentcore, config.agentRuntimeArn, runId),
           headFile,
           deleteMemory: (threadId) => deleteMemorySession(agentcore, config.memoryId, threadId),

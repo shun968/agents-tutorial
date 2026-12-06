@@ -13,7 +13,7 @@ import {
 } from './auth';
 import type { Aws, Member } from './aws';
 import type { Config } from './config';
-import { isMonthlyCostStopped, readMonthUsage, wouldExceedMonthlyCost } from './cost';
+import { readMonthUsage, wouldExceedMonthlyCost, wouldExceedUserCost } from './cost';
 import { isUuid, type Db, type Queryable, type Row } from './db';
 import { HttpError, notFound } from './errors';
 import { checkFileLimit, checkRunLimits, checkThreadLimit, limitError } from './limits';
@@ -220,11 +220,10 @@ export function createApp(deps: Deps) {
     const threads = await count(db, 'SELECT count(*)::int AS n FROM app.threads WHERE owner_sub = $1', [
       user.sub,
     ]);
-    // 金額は返さない。止まっているかどうかだけを返す
-    const monthlyCostStopped = isMonthlyCostStopped(
-      await readMonthUsage(db, jstMonthStart(now())),
-      config.cost,
-    );
+    // 金額は返さない。いま指示を送ると断られるかどうかだけを返す(指示の受け付けと同じ判定)
+    const monthStart = jstMonthStart(now());
+    const monthlyCostStopped = wouldExceedMonthlyCost(await readMonthUsage(db, monthStart), config.cost);
+    const userCostStopped = wouldExceedUserCost(await readMonthUsage(db, monthStart, user.sub), config.cost);
     return c.json({
       sub: user.sub,
       email: user.email,
@@ -236,6 +235,7 @@ export function createApp(deps: Deps) {
         threads,
         threadLimit: limits.threadsPerUser,
         monthlyCostStopped,
+        userCostStopped,
       },
     });
   });
@@ -448,6 +448,9 @@ export function createApp(deps: Deps) {
       // 月の費用の見積もり。この指示の見込みの額を足して、上限を超えるなら断る。
       // 月のロックの行に書き込んだあとなので、並行する指示とは、片方がやり直しになる
       if (wouldExceedMonthlyCost(month, config.cost)) throw limitError('limit_monthly_cost', limits);
+      // 続けて、送る本人の分。1人で全体の上限を使い切れないようにする
+      const mine = await readMonthUsage(q, jstMonthStart(at), user.sub);
+      if (wouldExceedUserCost(mine, config.cost)) throw limitError('limit_user_monthly_cost', limits);
       const res = await q.query(
         `INSERT INTO app.runs (id, thread_id, sender_sub, sender_name, instruction, status, created_at)
          VALUES ($1, $2, $3, $4, $5, 'queued', $6) RETURNING *`,
