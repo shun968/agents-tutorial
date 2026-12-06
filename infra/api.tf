@@ -1,62 +1,36 @@
-# API Gateway(HTTP API)でトークンを検証し、流量を絞ってから、Lambda(Hono)に渡す。
+# API は、Lambda(Hono)の関数 URL で受ける。関数 URL は、CloudFront が署名した要求だけを受け付ける(web.tf)。
+# 直接の呼び出しは、Lambda を動かす前に断られる。トークンの検証は、Lambda の中で行う。
 
-resource "aws_apigatewayv2_api" "main" {
-  name          = var.name
-  protocol_type = "HTTP"
-
-  cors_configuration {
-    allow_origins = local.allowed_origins
-    allow_methods = ["GET", "POST", "PUT", "PATCH", "DELETE"]
-    allow_headers = ["authorization", "content-type"]
-    max_age       = 3600
-  }
+resource "aws_lambda_function_url" "api" {
+  function_name      = aws_lambda_function.api.function_name
+  authorization_type = "AWS_IAM"
 }
 
-resource "aws_apigatewayv2_authorizer" "cognito" {
-  api_id           = aws_apigatewayv2_api.main.id
-  name             = "cognito"
-  authorizer_type  = "JWT"
-  identity_sources = ["$request.header.Authorization"]
-
-  jwt_configuration {
-    issuer   = "https://cognito-idp.${var.region}.amazonaws.com/${aws_cognito_user_pool.main.id}"
-    audience = [aws_cognito_user_pool_client.web.id]
-  }
+# CloudFront の、この配信だけに、関数 URL の呼び出しを許す。2つの許可が、どちらも要る
+resource "aws_lambda_permission" "api_cloudfront_url" {
+  statement_id           = "AllowCloudFrontInvokeFunctionUrl"
+  action                 = "lambda:InvokeFunctionUrl"
+  function_name          = aws_lambda_function.api.function_name
+  principal              = "cloudfront.amazonaws.com"
+  source_arn             = aws_cloudfront_distribution.web.arn
+  function_url_auth_type = "AWS_IAM"
 }
 
-resource "aws_apigatewayv2_integration" "api" {
-  api_id                 = aws_apigatewayv2_api.main.id
-  integration_type       = "AWS_PROXY"
-  integration_uri        = aws_lambda_function.api.invoke_arn
-  payload_format_version = "2.0"
+resource "aws_lambda_permission" "api_cloudfront_invoke" {
+  statement_id             = "AllowCloudFrontInvokeFunction"
+  action                   = "lambda:InvokeFunction"
+  function_name            = aws_lambda_function.api.function_name
+  principal                = "cloudfront.amazonaws.com"
+  source_arn               = aws_cloudfront_distribution.web.arn
+  invoked_via_function_url = true
 }
 
-# すべての経路を Hono に渡す。認証していない呼び出しは、Lambda に届かない
-resource "aws_apigatewayv2_route" "default" {
-  api_id             = aws_apigatewayv2_api.main.id
-  route_key          = "$default"
-  target             = "integrations/${aws_apigatewayv2_integration.api.id}"
-  authorization_type = "JWT"
-  authorizer_id      = aws_apigatewayv2_authorizer.cognito.id
-}
-
-resource "aws_apigatewayv2_stage" "default" {
-  api_id      = aws_apigatewayv2_api.main.id
-  name        = "$default"
-  auto_deploy = true
-
-  default_route_settings {
-    throttling_rate_limit  = var.api_throttle.rate
-    throttling_burst_limit = var.api_throttle.burst
-  }
-}
-
-resource "aws_lambda_permission" "api_gateway" {
-  statement_id  = "AllowHttpApi"
-  action        = "lambda:InvokeFunction"
-  function_name = aws_lambda_function.api.function_name
-  principal     = "apigateway.amazonaws.com"
-  source_arn    = "${aws_apigatewayv2_api.main.execution_arn}/*"
+# アプリクライアントの ID。Lambda の環境変数に直接書くと、
+# Lambda → クライアント → CloudFront のドメイン → 関数 URL → Lambda と参照が循環するので、パラメータに置く
+resource "aws_ssm_parameter" "user_pool_client_id" {
+  name  = "/${var.name}/user-pool-client-id"
+  type  = "String"
+  value = aws_cognito_user_pool_client.web.id
 }
 
 # ---- Lambda(Hono) ----
@@ -70,6 +44,9 @@ resource "aws_lambda_function" "api" {
   memory_size   = 512
   timeout       = 15
 
+  # 大量の要求が届いても、ワーカーとツールの分の同時実行数を残す
+  reserved_concurrent_executions = var.api_reserved_concurrency
+
   filename         = coalesce(var.api_zip, data.archive_file.placeholder_node.output_path)
   source_code_hash = var.api_zip != null ? filebase64sha256(var.api_zip) : data.archive_file.placeholder_node.output_base64sha256
 
@@ -77,11 +54,13 @@ resource "aws_lambda_function" "api" {
     variables = merge(local.limits_env, {
       ALLOWED_GROUPS = join(",", var.user_groups)
       USER_POOL_ID   = aws_cognito_user_pool.main.id
-      DSQL_ENDPOINT  = local.dsql_endpoint
-      DSQL_DB_ROLE   = "api"
-      FILES_BUCKET   = aws_s3_bucket.files.bucket
-      QUEUE_URL      = aws_sqs_queue.runs.url
-      MEMORY_ID      = aws_bedrockagentcore_memory.main.id
+      # トークンの宛先(aud)の検証に使う、アプリクライアントの ID の置き場所
+      USER_POOL_CLIENT_ID_PARAM = "/${var.name}/user-pool-client-id"
+      DSQL_ENDPOINT             = local.dsql_endpoint
+      DSQL_DB_ROLE              = "api"
+      FILES_BUCKET              = aws_s3_bucket.files.bucket
+      QUEUE_URL                 = aws_sqs_queue.runs.url
+      MEMORY_ID                 = aws_bedrockagentcore_memory.main.id
 
       # 月の推定費用がこの額に達したら、新しい指示を断る
       LIMIT_MONTHLY_COST_USD    = tostring(var.monthly_cost_stop_usd)
@@ -129,6 +108,13 @@ data "aws_iam_policy_document" "api" {
       "cognito-idp:ListUsersInGroup",
     ]
     resources = [aws_cognito_user_pool.main.arn]
+  }
+
+  # トークンの検証に使う、アプリクライアントの ID
+  statement {
+    sid       = "ClientId"
+    actions   = ["ssm:GetParameter"]
+    resources = ["arn:aws:ssm:${var.region}:${local.account_id}:parameter/${var.name}/user-pool-client-id"]
   }
 
   # スレッドの削除で、記憶を消す

@@ -1,7 +1,7 @@
 # apps/api
 
-画面から呼ばれる HTTP API。Hono を Lambda(nodejs24.x、arm64)で動かす。
-API Gateway が Cognito の ID トークンを検証したあとに呼ばれる。
+画面から呼ばれる HTTP の API。Hono を Lambda(nodejs24.x、arm64)で動かす。
+CloudFront の後ろの、Lambda の関数 URL で呼ばれる(API Gateway は使わない)。ID トークンは、この Lambda が検証する。
 
 ## ビルドとテスト
 
@@ -22,6 +22,7 @@ Terraform の変数 `api_zip` に、`dist/lambda.zip` のパスを渡す。
 | ファイル | 内容 |
 |---|---|
 | `src/app.ts` | すべての経路。招待の確認、入力の確認、上限の判定 |
+| `src/token.ts` | ID トークンの検証(`aws-jwt-verify`)と、クライアント ID の読み込み(Parameter Store) |
 | `src/auth.ts` | グループのクレームの読み取りと、`getThreadAccess`(スレッドを見てよいかの判定。ここ1か所) |
 | `src/limits.ts`、`src/time.ts` | 上限の判定と、日本時間の日・月の区切り |
 | `src/cost.ts` | 月の費用の見積もりと、上限での停止 |
@@ -34,10 +35,16 @@ Terraform の変数 `api_zip` に、`dist/lambda.zip` のパスを渡す。
 
 ## 動きの要点
 
+- **経路は `/api` の下。** 関数 URL には、`/api` を含む経路が届く(`GET /api/me` など)。`/api` の外と、知らない経路は、404 の JSON を返す。画面と同じオリジンなので、CORS の処理は持たない
+- **ID トークンは `X-Id-Token` ヘッダーで受ける**(`Bearer` は付けない)。`Authorization` ヘッダーは見ない(CloudFront が、関数 URL への署名で上書きする)。イベントの `requestContext.authorizer` も見ない
+- **すべての経路で、最初にトークンを検証する。** 署名(ユーザープールの JWKS)、発行元(`https://cognito-idp.<AWS_REGION>.amazonaws.com/<USER_POOL_ID>`)、対象(アプリクライアントの ID)、種類(`token_use` が `id`)、期限。ない、正しくない、期限切れは、どれも 401 `{"error":"unauthorized"}` で、理由は返さない。トークンは記録しない。JWKS は、実行環境が続く間、使い回す
+- **アプリクライアントの ID は、Parameter Store から読む。** 環境変数 `USER_POOL_CLIENT_ID_PARAM` が、パラメーター(String)の名前を持つ(Terraform の依存の循環を避けるため、ID そのものは環境変数にできない)。最初の呼び出しで読み、読めたら実行環境が続く間は使い回す。読めなかった場合は覚えず、次の呼び出しでもう一度読む。読めない間と、`USER_POOL_ID` か `USER_POOL_CLIENT_ID_PARAM` がない間は、すべての呼び出しを 401 にして、エラーを記録する(Lambda の起動は止めない)
+- すべての応答(成功、エラー、401、404)に `Cache-Control: no-store` を付ける。CloudFront にも、ブラウザーにも保存させない
+- 本文のハッシュ(`x-amz-content-sha256`)は、画面が付け、CloudFront と関数 URL が確かめる。この Lambda は見ない
+
 - 招待されていない利用者(許可されたグループに入っていない)は、DSQL に触る前に 403 `not_invited` で断る
 - スレッドがない場合と、見る権限がない場合は、どちらも 404。メンバーが所有者だけの操作をした場合は 403 `forbidden`
 - ID(スレッド、ファイル、実行)は、アプリが UUID を作る。競合でトランザクションをやり直しても、同じ ID になる
-- ID トークン(`token_use` が `id`)だけを受け付ける。それ以外は 401 `invalid_token`
 - **上限の判定と、並行する呼び出し。** DSQL が見つけるのは、同じ行への書き込みどうしの競合だけで、「数えてから足す」はそのままでは並行する呼び出しがどちらも通る。そこで、数える前に、同じトランザクションの中で共通の行に実際に書き込む。並行するトランザクションは、片方がコミットで失敗(40001)し、`db.tx` がやり直して数え直す
   - 指示: スレッドの行(`version` と `last_run_at`)、`app.locks` の `user:{sub}`、`month:{YYYY-MM}`(日本時間)
   - スレッドの作成: `app.locks` の `user:{sub}`
@@ -65,12 +72,14 @@ Terraform の変数 `api_zip` に、`dist/lambda.zip` のパスを渡す。
 
 ## 確かめていないこと
 
-実機(AWS)では動かしていない。型の確認、単体テスト、ビルド、ビルドした `index.mjs` を手元で読み込んで 403 が返ること、までを確かめた。
+実機(AWS)では動かしていない。型の確認、単体テスト、ビルド、ビルドした `index.mjs` を手元で読み込み、関数 URL の形のイベントに 401 と 404 が返ること、までを確かめた。トークンの検証は、手元で作った鍵と JWKS を使い、本物の `aws-jwt-verify` で試している(ネットワークは使わない)。
 
 - DSQL への接続(`pg` と `@aws-sdk/dsql-signer` のトークン)と、SQL が DSQL で通ること
 - S3 の CopyObject が、いまの権限(バケットのオブジェクトへの `s3:GetObject` と `s3:PutObject`)で通ること。タグのないオブジェクトのコピーには、ほかの権限は要らないはずだが、実機では確かめていない
 - 並行して同じキーの行を作ったときに、DSQL が 40001 と 23505 のどちらを、どこで(文か、コミットか)返すか。どちらでも、やり直すようにしている
 - 同じ行への `UPDATE` どうしが、コミットで 40001 になること(公式ページの表で確かめた。実機では確かめていない)。上限の判定は、これに頼っている
-- HTTP API が `cognito:groups` を渡す形(配列、`[a b]`、JSON の文字列のどれでも読むようにしている)
+- 本物の Cognito の JWKS の取得(Lambda からの外向きの通信)と、本物の ID トークンでの検証
+- Parameter Store の読み込み(`ssm:GetParameter`)
+- CloudFront と関数 URL を通したときの、ヘッダーと本文の届き方(関数 URL のイベントの形は、Hono のアダプターのテストで確かめた)
 - AgentCore Memory の `ListEvents` が、セッションがないときに何を返すか(`ResourceNotFoundException` は、空として扱っている)
 - Cognito の `ListUsersInGroup` が返す属性(`sub`、`email`、`name`)。Google でログインした利用者に `name` がなければ、メールアドレスを名前にする

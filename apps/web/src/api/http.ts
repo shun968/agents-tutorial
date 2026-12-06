@@ -1,4 +1,5 @@
-// 本物の API を呼ぶ。ID トークンを Bearer で付ける。
+// 本物の API を呼ぶ。API は、画面と同じオリジンの /api にある(CloudFront の後ろの Lambda)。
+// ID トークンは X-Id-Token で送る。Authorization は、CloudFront が自分の署名に置き換えるので使わない。
 
 import type { AppConfig } from '../config';
 import { ApiError, AuthRequiredError, errorFromBody, messageFor, toNetworkError } from './errors';
@@ -17,18 +18,37 @@ export const API_TIMEOUT_MS = 20_000;
 // ファイルの送信は時間がかかるので、署名の期限(5 分)に合わせる
 const UPLOAD_TIMEOUT_MS = 300_000;
 
+const EMPTY = new Uint8Array(0);
+
+// 本文の SHA-256 を、小文字の 16 進で返す。
+// CloudFront の後ろの Lambda(関数 URL)は、本文のハッシュが付いていない書き込みを受け付けない
+export async function sha256Hex(bytes: Uint8Array<ArrayBuffer>): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', bytes);
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
 export function createHttpApi(config: Pick<AppConfig, 'apiUrl'>, deps: HttpDeps): Api {
   const doFetch = deps.fetch ?? ((...a: Parameters<typeof fetch>) => fetch(...a));
 
-  async function send(method: string, path: string, body: unknown, force: boolean): Promise<Response> {
+  type Prepared = { method: string; path: string; bytes: Uint8Array<ArrayBuffer> | null; hash: string | null };
+
+  // 本文を一度だけ文字列にし、そのバイト列を、ハッシュの計算と送信の両方に使う
+  async function prepare(method: string, path: string, body: unknown): Promise<Prepared> {
+    const bytes = body === undefined ? null : new TextEncoder().encode(JSON.stringify(body));
+    const hash = method === 'GET' || method === 'HEAD' ? null : await sha256Hex(bytes ?? EMPTY);
+    return { method, path, bytes, hash };
+  }
+
+  async function send(p: Prepared, force: boolean): Promise<Response> {
     const token = await deps.getToken(force);
-    const headers: Record<string, string> = { Authorization: `Bearer ${token}` };
-    if (body !== undefined) headers['Content-Type'] = 'application/json';
+    const headers: Record<string, string> = { 'X-Id-Token': token };
+    if (p.bytes) headers['Content-Type'] = 'application/json';
+    if (p.hash) headers['x-amz-content-sha256'] = p.hash;
     try {
-      return await doFetch(`${config.apiUrl}${path}`, {
-        method,
+      return await doFetch(`${config.apiUrl}${p.path}`, {
+        method: p.method,
         headers,
-        body: body === undefined ? undefined : JSON.stringify(body),
+        body: p.bytes ?? undefined,
         signal: AbortSignal.timeout(API_TIMEOUT_MS),
       });
     } catch (e) {
@@ -37,11 +57,12 @@ export function createHttpApi(config: Pick<AppConfig, 'apiUrl'>, deps: HttpDeps)
   }
 
   async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+    const prepared = await prepare(method, path, body);
     let res: Response;
     try {
-      res = await send(method, path, body, false);
+      res = await send(prepared, false);
       // 401 は、トークンを取り直して一度だけやり直す
-      if (res.status === 401) res = await send(method, path, body, true);
+      if (res.status === 401) res = await send(prepared, true);
     } catch (e) {
       if (e instanceof AuthRequiredError) deps.onSignedOut();
       throw e;
@@ -96,7 +117,7 @@ export function buildUploadForm(upload: Upload, file: Blob): FormData {
 }
 
 async function postToStorage(upload: Upload, file: File, doFetch: typeof fetch): Promise<void> {
-  // S3 には Authorization を付けない。Content-Type はブラウザーが multipart の境界つきで付ける
+  // S3 には、トークンもハッシュも付けない(署名付き POST の条件にない項目は送らない)。Content-Type はブラウザーが multipart の境界つきで付ける
   let res: Response;
   try {
     res = await doFetch(upload.url, { method: 'POST', body: buildUploadForm(upload, file), signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS) });

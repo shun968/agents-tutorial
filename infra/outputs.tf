@@ -5,7 +5,7 @@ output "web_url" {
 
 output "api_url" {
   description = "API の URL"
-  value       = aws_apigatewayv2_api.main.api_endpoint
+  value       = "${local.web_origin}/api"
 }
 
 output "google_redirect_uri" {

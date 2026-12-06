@@ -9,8 +9,8 @@ export interface Identity {
   groups: string[];
 }
 
-// cognito:groups は、配列で届く場合と、"[members other]" のような文字列で届く場合がある
-// (HTTP API は、配列のクレームを文字列にする)。ない場合は、グループなし
+// cognito:groups は、検証したトークンでは配列で届く。"[members other]" のような文字列でも読めるようにしてある。
+// ない場合は、グループなし
 export function parseGroups(claim: unknown): string[] {
   if (Array.isArray(claim)) {
     // 数字だけのグループ名が、数値で届いても落とさない
@@ -43,12 +43,7 @@ function splitGroups(text: string): string[] {
     .filter((g) => g !== '');
 }
 
-// ID トークンだけを受け付ける。アクセストークンも、API Gateway の検証(発行元と対象)を通りうる
-export function isIdToken(claims: unknown): boolean {
-  return typeof claims === 'object' && claims !== null && (claims as Record<string, unknown>).token_use === 'id';
-}
-
-// API Gateway が検証した ID トークンのクレームから、利用者を作る
+// 検証した ID トークンのクレームから、利用者を作る
 export function identityFromClaims(claims: unknown): Identity | null {
   if (typeof claims !== 'object' || claims === null) return null;
   const c = claims as Record<string, unknown>;
