@@ -80,9 +80,13 @@ data "aws_iam_policy_document" "worker" {
     resources = [aws_sqs_queue.runs.arn]
   }
 
+  # 実行ごとにセッションを作り、終わったら(時間切れのときも)止める
   statement {
-    sid     = "InvokeAgent"
-    actions = ["bedrock-agentcore:InvokeAgentRuntime"]
+    sid = "InvokeAgent"
+    actions = [
+      "bedrock-agentcore:InvokeAgentRuntime",
+      "bedrock-agentcore:StopRuntimeSession",
+    ]
     resources = [
       aws_bedrockagentcore_agent_runtime.main.agent_runtime_arn,
       "${aws_bedrockagentcore_agent_runtime.main.agent_runtime_arn}/runtime-endpoint/*",
@@ -95,10 +99,11 @@ data "aws_iam_policy_document" "worker" {
     resources = [aws_dsql_cluster.main.arn]
   }
 
-  # 保持期間を過ぎたスレッドの掃除
+  # 実行の前に、添付ファイルが受け付けたときのままかを確かめる(GetObject)。
+  # 保持期間を過ぎたスレッドと、持ち主のいないファイルを掃除する(DeleteObject)
   statement {
-    sid       = "FilesDelete"
-    actions   = ["s3:DeleteObject"]
+    sid       = "Files"
+    actions   = ["s3:GetObject", "s3:DeleteObject"]
     resources = ["${aws_s3_bucket.files.arn}/*"]
   }
 

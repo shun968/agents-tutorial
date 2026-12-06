@@ -350,6 +350,10 @@ resource "aws_bedrockagentcore_agent_runtime" "main" {
     CODE_INTERPRETER_ID = aws_bedrockagentcore_code_interpreter.main.code_interpreter_id
     FILES_BUCKET        = aws_s3_bucket.files.bucket
     LIMIT_CODE_RUNS     = tostring(var.limits.code_runs_per_run)
+    LIMIT_TOOL_CALLS    = tostring(var.limits.tool_calls_per_run)
+
+    # ワーカーが打ち切るより少し前に、エージェントが自分で終わる
+    RUN_DEADLINE_SECONDS = tostring(var.run_timeout_seconds - 30)
   }
 
   depends_on = [aws_iam_role_policy.runtime]
