@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import { api } from '../api';
-import { ApiError, describeError } from '../api/errors';
+import { ApiError, describeError, NetworkError } from '../api/errors';
 import type { FileItem, Me, Run, RunStatus, ThreadDetail } from '../api/types';
 import { formatBytes, formatDateTime } from '../format';
 import {
@@ -33,26 +33,38 @@ export function ThreadPage(props: { threadId: string; me: Me; onUsageChanged: ()
   const [uploading, setUploading] = useState('');
   const [sharing, setSharing] = useState(false);
   const alive = useRef(true);
-  const loading = useRef(false);
+  // 読み込みの通し番号。最後に始めたものの応答だけを画面に反映する
+  const seq = useRef(0);
+  // 応答を待っている読み込みの番号(なければ 0)
+  const inFlight = useRef(0);
+  const hasDetail = useRef(false);
+  hasDetail.current = detail !== null;
 
-  // quiet = true は、定期的な再読み込み。一時的な失敗では、表示を変えない
+  // quiet = true は、定期的な再読み込みなど。一時的な失敗では、表示を変えない
   const load = useCallback(
-    async (quiet = false) => {
-      if (loading.current && quiet) return;
-      loading.current = true;
+    async (quiet = false, skipIfBusy = false) => {
+      if (skipIfBusy && inFlight.current !== 0) return;
+      const mine = ++seq.current;
+      inFlight.current = mine;
       try {
         const d = await api().getThread(threadId);
-        if (alive.current) {
-          setDetail(d);
-          setLoadError('');
-        }
+        // 後から始めた読み込みがあれば、古い応答で上書きしない
+        if (!alive.current || mine !== seq.current) return;
+        setDetail(d);
+        setLoadError('');
       } catch (e) {
-        if (!alive.current) return;
+        if (!alive.current || mine !== seq.current) return;
         const gone = e instanceof ApiError && e.status === 404;
         if (gone) setDetail(null);
-        if (gone || !quiet) setLoadError(describeError(e));
+        if (gone || !hasDetail.current) {
+          if (gone || !quiet) setLoadError(describeError(e));
+        } else if (!quiet) {
+          // 表示中の内容は残し、古いかもしれないことを見える場所に出す
+          setError(`最新の状態を読み込めませんでした。${describeError(e)}`);
+        }
       } finally {
-        loading.current = false;
+        // 古い読み込みが、新しい読み込みの印を消さないようにする
+        if (inFlight.current === mine) inFlight.current = 0;
       }
     },
     [threadId],
@@ -70,7 +82,7 @@ export function ThreadPage(props: { threadId: string; me: Me; onUsageChanged: ()
   const polling = detail?.runs.some(isActive) ?? false;
   useEffect(() => {
     if (!polling) return;
-    const timer = window.setInterval(() => void load(true), POLL_INTERVAL_MS);
+    const timer = window.setInterval(() => void load(true, true), POLL_INTERVAL_MS);
     return () => window.clearInterval(timer);
   }, [polling, load]);
 
@@ -103,12 +115,17 @@ export function ThreadPage(props: { threadId: string; me: Me; onUsageChanged: ()
     setSending(true);
     setError('');
     try {
-      await api().createRun(threadId, text);
+      const run = await api().createRun(threadId, text);
+      // 返ってきた実行をすぐに表示する。読み直しに失敗しても、定期的な読み直しが始まる
+      setDetail((d) => (d && !d.runs.some((r) => r.id === run.id) ? { ...d, runs: [...d.runs, run] } : d));
       setInstruction('');
       onUsageChanged();
       await load();
     } catch (err) {
+      if (!alive.current) return;
       setError(describeError(err));
+      // サーバー側で受け付けられていた場合に備えて、実行と回数を読み直す(エラーの表示は残す)
+      await load(true);
     } finally {
       if (alive.current) setSending(false);
     }
@@ -127,17 +144,26 @@ export function ThreadPage(props: { threadId: string; me: Me; onUsageChanged: ()
       return;
     }
     setUploading(file.name);
+    let failed = false;
     try {
       const created = await api().createFile(threadId, { name: file.name, contentType, sizeBytes: file.size });
       // ブラウザーが種類を付けなかった場合も、署名の条件と同じ Content-Type で送る
       const body = file.type === contentType ? file : new File([file], file.name, { type: contentType });
       await api().uploadToStorage(created.upload, body);
-      await api().completeFile(threadId, created.file.id);
+      try {
+        await api().completeFile(threadId, created.file.id);
+      } catch (err) {
+        // S3 には置けているので、通信の失敗なら、完了の通知だけをもう一度試す
+        if (!(err instanceof NetworkError)) throw err;
+        await api().completeFile(threadId, created.file.id);
+      }
     } catch (err) {
-      setError(describeError(err));
+      failed = true;
+      if (alive.current) setError(describeError(err));
     } finally {
       if (alive.current) setUploading('');
-      await load();
+      // 失敗したときは、その理由の表示を残したまま読み直す
+      await load(failed);
     }
   };
 

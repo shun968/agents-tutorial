@@ -1,7 +1,7 @@
 // 本物の API を呼ぶ。ID トークンを Bearer で付ける。
 
 import type { AppConfig } from '../config';
-import { ApiError, AuthRequiredError, errorFromBody, messageFor } from './errors';
+import { ApiError, AuthRequiredError, errorFromBody, messageFor, toNetworkError } from './errors';
 import type { Api, FileItem, Me, Member, Run, Thread, ThreadDetail, Upload } from './types';
 
 export type HttpDeps = {
@@ -12,6 +12,11 @@ export type HttpDeps = {
   fetch?: typeof fetch;
 };
 
+// 応答が返らない呼び出しを、この時間で打ち切る(止まった読み直しが、次の読み直しをふさがないように)
+export const API_TIMEOUT_MS = 20_000;
+// ファイルの送信は時間がかかるので、署名の期限(5 分)に合わせる
+const UPLOAD_TIMEOUT_MS = 300_000;
+
 export function createHttpApi(config: Pick<AppConfig, 'apiUrl'>, deps: HttpDeps): Api {
   const doFetch = deps.fetch ?? ((...a: Parameters<typeof fetch>) => fetch(...a));
 
@@ -19,11 +24,16 @@ export function createHttpApi(config: Pick<AppConfig, 'apiUrl'>, deps: HttpDeps)
     const token = await deps.getToken(force);
     const headers: Record<string, string> = { Authorization: `Bearer ${token}` };
     if (body !== undefined) headers['Content-Type'] = 'application/json';
-    return doFetch(`${config.apiUrl}${path}`, {
-      method,
-      headers,
-      body: body === undefined ? undefined : JSON.stringify(body),
-    });
+    try {
+      return await doFetch(`${config.apiUrl}${path}`, {
+        method,
+        headers,
+        body: body === undefined ? undefined : JSON.stringify(body),
+        signal: AbortSignal.timeout(API_TIMEOUT_MS),
+      });
+    } catch (e) {
+      throw toNetworkError(e);
+    }
   }
 
   async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
@@ -41,11 +51,15 @@ export function createHttpApi(config: Pick<AppConfig, 'apiUrl'>, deps: HttpDeps)
       throw new AuthRequiredError();
     }
     if (res.status === 204) return undefined as T;
-    const data: unknown = await res.json().catch(() => null);
+    const data: unknown = await res.json().catch(() => undefined);
     if (!res.ok) {
       const err = errorFromBody(res.status, data);
       if (err.code === 'not_invited') deps.onNotInvited();
       throw err;
+    }
+    // 成功なのに本文を読めないのは、通信の失敗ではなく、応答の不備として扱う
+    if (typeof data !== 'object' || data === null) {
+      throw new ApiError(res.status, 'bad_response', 'サーバーの応答を読めませんでした。少し待ってからお試しください。');
     }
     return data as T;
   }
@@ -83,7 +97,12 @@ export function buildUploadForm(upload: Upload, file: Blob): FormData {
 
 async function postToStorage(upload: Upload, file: File, doFetch: typeof fetch): Promise<void> {
   // S3 には Authorization を付けない。Content-Type はブラウザーが multipart の境界つきで付ける
-  const res = await doFetch(upload.url, { method: 'POST', body: buildUploadForm(upload, file) });
+  let res: Response;
+  try {
+    res = await doFetch(upload.url, { method: 'POST', body: buildUploadForm(upload, file), signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS) });
+  } catch (e) {
+    throw toNetworkError(e);
+  }
   if (!res.ok) {
     throw new ApiError(res.status, 'upload_failed', messageFor(res.status, 'upload_failed', 'ファイルを送れませんでした。もう一度お試しください。'));
   }

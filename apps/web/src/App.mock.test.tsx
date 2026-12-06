@@ -104,3 +104,26 @@ it('招待されていない利用者には、案内の画面を出す', async (
   expect(await screen.findByRole('heading', { name: 'まだ招待されていません' })).toBeTruthy();
   expect(screen.getByRole('button', { name: 'ログインし直す' })).toBeTruthy();
 });
+
+it('壊れた URL(/threads/%)でも画面が消えず、見つからない表示にする', async () => {
+  window.history.replaceState(null, '', '/threads/%');
+  await renderApp('1');
+  fireEvent.click(await screen.findByRole('button', { name: 'Google でログイン' }));
+  expect(await screen.findByRole('heading', { name: 'ページが見つかりません' })).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'ログアウト' })).toBeTruthy();
+});
+
+it('/callback の処理に失敗しても、ログイン済みなら、そのまま続ける', async () => {
+  sessionStorage.setItem('file-checker.tokens', JSON.stringify({ idToken: 'mock-token', refreshToken: null, expiresAt: Date.now() + 3_600_000 }));
+  window.history.replaceState(null, '', '/callback?code=used&state=stale');
+  await renderApp('1');
+  expect(await screen.findByText('契約書の確認')).toBeTruthy();
+  expect(window.location.pathname).toBe('/');
+  expect(screen.queryByRole('button', { name: 'Google でログイン' })).toBeNull();
+});
+
+it('/callback の処理に失敗し、ログインもしていなければ、理由を出す', async () => {
+  window.history.replaceState(null, '', '/callback?error=access_denied');
+  await renderApp('1');
+  expect((await screen.findByRole('alert')).textContent).toContain('ログインできませんでした');
+});

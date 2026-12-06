@@ -43,7 +43,8 @@ async function setup(): Promise<{ config: AppConfig; phase: Phase }> {
       navigate(await completeLogin(config, window.location.search), true);
     } catch (e) {
       navigate('/', true);
-      return { config, phase: { kind: 'signedOut', message: describeError(e) } };
+      // すでにログイン済み(古い /callback を開き直したなど)なら、そのまま続ける
+      if (!hasSession()) return { config, phase: { kind: 'signedOut', message: describeError(e) } };
     }
   }
   return { config, phase: hasSession() ? await loadMe() : { kind: 'signedOut' } };
@@ -56,6 +57,17 @@ async function loadMe(): Promise<Phase> {
     if (e instanceof ApiError && e.code === 'not_invited') return { kind: 'notInvited' };
     if (e instanceof AuthRequiredError) return { kind: 'signedOut', message: e.message };
     return { kind: 'fatal', message: describeError(e) };
+  }
+}
+
+// /threads/:id の id を取り出す。壊れた %xx(/threads/% など)は、ないページとして扱う
+export function threadIdFromPath(path: string): string | null {
+  const raw = /^\/threads\/([^/]+)\/?$/.exec(path)?.[1];
+  if (!raw) return null;
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return null;
   }
 }
 
@@ -119,7 +131,8 @@ export function App() {
 
   const signOut = useCallback(() => {
     if (!config) return;
-    logout(config);
+    // Cognito のログアウトへ移動を始めたあとは、履歴や画面を触らない
+    if (logout(config)) return;
     navigate('/', true);
     setPhase({ kind: 'signedOut' });
   }, [config]);
@@ -150,7 +163,7 @@ export function App() {
   if (phase.kind === 'notInvited') return <NotInvitedPage onRelogin={relogin} onLogout={signOut} />;
 
   const me = phase.me;
-  const threadId = /^\/threads\/([^/]+)\/?$/.exec(path)?.[1];
+  const threadId = threadIdFromPath(path);
 
   return (
     <>
@@ -169,7 +182,7 @@ export function App() {
       </header>
       <main className="container">
         {threadId ? (
-          <ThreadPage key={threadId} threadId={decodeURIComponent(threadId)} me={me} onUsageChanged={refreshMe} />
+          <ThreadPage key={threadId} threadId={threadId} me={me} onUsageChanged={refreshMe} />
         ) : path === '/' ? (
           <ThreadListPage me={me} onUsageChanged={refreshMe} />
         ) : (
