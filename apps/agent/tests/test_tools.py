@@ -1,0 +1,72 @@
+import json
+
+from checker.tools import FileToolbox, build_tools
+
+from .conftest import OTHER_THREAD, PDF, PNG, STRANGER, THREAD
+
+
+class FakeGateway:
+    def __init__(self):
+        self.calls = []
+
+    def call_tool(self, name, arguments):
+        self.calls.append((name, arguments))
+        return '{"ok": true}'
+
+
+def make(request_obj):
+    gateway = FakeGateway()
+    return FileToolbox(request_obj, gateway, "file-tools"), gateway
+
+
+def test_get_file_info_injects_thread_id(request_obj):
+    toolbox, gateway = make(request_obj)
+    assert toolbox.get_file_info(PDF) == '{"ok": true}'
+    assert gateway.calls == [("file-tools___get_file_info", {"thread_id": THREAD, "file_id": PDF})]
+
+
+def test_unknown_file_id_is_rejected_without_calling_gateway(request_obj):
+    toolbox, gateway = make(request_obj)
+    for bad in [STRANGER, f"{OTHER_THREAD}/{PDF}", f"../{OTHER_THREAD}/{PDF}", "", None, 1, PDF.upper(), {"x": 1}]:
+        assert "error" in json.loads(toolbox.get_file_info(bad))
+        assert "error" in json.loads(toolbox.extract_pdf_text(bad))
+    assert gateway.calls == []
+
+
+def test_extract_pdf_text_passes_page_range(request_obj):
+    toolbox, gateway = make(request_obj)
+    toolbox.extract_pdf_text(PDF, 2, 3)
+    toolbox.extract_pdf_text(PDF)
+    assert gateway.calls == [
+        ("file-tools___extract_pdf_text", {"thread_id": THREAD, "file_id": PDF, "first_page": 2, "last_page": 3}),
+        ("file-tools___extract_pdf_text", {"thread_id": THREAD, "file_id": PDF}),
+    ]
+
+
+def test_extract_pdf_text_rejects_png_and_bad_pages(request_obj):
+    toolbox, gateway = make(request_obj)
+    assert "error" in json.loads(toolbox.extract_pdf_text(PNG))
+    for first, last in [(0, None), (-1, None), ("1", None), (True, None), (1.5, None), (3, 2)]:
+        assert "error" in json.loads(toolbox.extract_pdf_text(PDF, first, last))
+    assert gateway.calls == []
+
+
+def test_tool_specs_do_not_expose_thread_id_or_keys(request_obj):
+    toolbox, _ = make(request_obj)
+
+    class Runner:
+        def run(self, code):
+            return "ran"
+
+    tools = build_tools(toolbox, Runner())
+    specs = {t.tool_name: t.tool_spec for t in tools}
+    assert set(specs) == {"get_file_info", "extract_pdf_text", "run_python"}
+    assert set(specs["get_file_info"]["inputSchema"]["json"]["properties"]) == {"file_id"}
+    assert set(specs["extract_pdf_text"]["inputSchema"]["json"]["properties"]) == {
+        "file_id",
+        "first_page",
+        "last_page",
+    }
+    assert set(specs["run_python"]["inputSchema"]["json"]["properties"]) == {"code"}
+    # 関数として直接呼べる
+    assert tools[2](code="print(1)") == "ran"

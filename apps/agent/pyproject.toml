@@ -1,0 +1,17 @@
+[project]
+name = "file-checker-agent"
+version = "0.1.0"
+description = "ファイルを検証するエージェント(AgentCore Runtime)"
+requires-python = ">=3.13"
+dependencies = [
+    "bedrock-agentcore>=1.30",
+    "strands-agents>=1.69",
+    "boto3>=1.44",
+]
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
