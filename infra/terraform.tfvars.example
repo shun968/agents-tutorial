@@ -1,0 +1,11 @@
+# terraform.tfvars に写して値を入れる。terraform.tfvars は git で管理しない。
+
+google_client_id     = "xxxxxxxx.apps.googleusercontent.com"
+google_client_secret = "xxxxxxxx"
+budget_email         = "you@example.com"
+
+# アプリをビルドしたら、ZIP のパスを渡す。渡さない間は、仮のコードで構築される
+# api_zip    = "../apps/api/dist/lambda.zip"
+# worker_zip = "../apps/worker/dist/lambda.zip"
+# tools_zip  = "../apps/tools/dist/lambda.zip"
+# agent_zip  = "../apps/agent/dist/agent.zip"
