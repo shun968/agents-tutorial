@@ -1,0 +1,85 @@
+# apps/web
+
+`file-checker` の画面。React + Vite + TypeScript。S3 と CloudFront で配信する。
+
+## 準備
+
+```sh
+pnpm install
+```
+
+## ビルドとテスト
+
+```sh
+pnpm typecheck   # 型の確認
+pnpm test        # 単体テスト(PKCE、トークンの期限、API のエラーの文、偽物の API での画面の表示)
+pnpm build       # dist/ に成果物を出す
+```
+
+## 手元で動かす
+
+### AWS なしで試す(偽物の API)
+
+```sh
+pnpm dev:mock                      # http://localhost:5173
+VITE_MOCK=not_invited pnpm dev     # 「招待されていない」画面を試す
+```
+
+メモリ上の偽物の API(`src/api/mock.ts`)で動く。ログインのボタンを押すと、その場でログイン済みになる。
+送った指示は、2 秒で「実行中」、7 秒で「完了」になる。偽物は、本番のビルドには入らない。
+
+### 本物の API につなぐ
+
+`public/config.json` を作る(git では管理しない)。値は `infra/` で `terraform output` から取る。
+
+```sh
+cd ../../infra
+REGION=ap-northeast-1
+POOL=$(terraform output -raw user_pool_id)
+# Cognito のドメインは、google_javascript_origin の出力と同じ値
+jq -n \
+  --arg region "$REGION" \
+  --arg apiUrl "$(terraform output -raw api_url)" \
+  --arg cognitoDomain "$(terraform output -raw google_javascript_origin)" \
+  --arg userPoolId "$POOL" \
+  --arg clientId "$(terraform output -raw user_pool_client_id)" \
+  '{region: $region, apiUrl: $apiUrl, cognitoDomain: $cognitoDomain, userPoolId: $userPoolId, clientId: $clientId,
+    redirectUri: "http://localhost:5173/callback", logoutUri: "http://localhost:5173"}' \
+  > ../apps/web/public/config.json
+cd ../apps/web
+pnpm dev
+```
+
+配備先の `https://<CloudFront のドメイン>/config.json` を、そのまま `public/config.json` に保存してもよい。
+`pnpm dev` のときは、`redirectUri` と `logoutUri` を、開いているオリジン(`http://localhost:5173`)に置き換える。
+ポートは 5173 に固定している(Cognito に登録したコールバックと合わせるため)。
+
+## 配備
+
+`config.json` は Terraform が S3 に置くので、消さないように除外する。
+
+```sh
+pnpm build
+aws s3 sync dist "s3://$(cd ../../infra && terraform output -raw web_bucket)" --delete --exclude config.json
+aws cloudfront create-invalidation \
+  --distribution-id "$(cd ../../infra && terraform output -raw web_distribution_id)" --paths '/*'
+```
+
+## しくみ
+
+- 起動時に `/config.json` を読む。秘密の値は入っていない
+- ログインは、Cognito のマネージドログインに対する認可コード + PKCE(`src/auth/`)。ライブラリは使わず、Web Crypto で作る。`state` が一致しない応答は受け取らない
+- トークンは sessionStorage に置く。API を呼ぶ前に、期限の 60 秒前を過ぎていれば更新する。API が 401 を返したら、更新して一度だけやり直す
+- API には ID トークンを `Authorization: Bearer` で付ける(`src/api/http.ts`)。エラーのコードは、日本語の文に直す(`src/api/errors.ts`)
+- 実行待ちか実行中の指示がある間、3 秒ごとにスレッドを読み直す
+- 結果と指示は、文字としてだけ表示する(HTML にしない)
+- ファイルの種類・大きさ・数、指示の回数の上限は、画面でも先に確かめる(`src/limits.ts`)。正はサーバーの設定で、値を変えるときはここも直す
+
+## 確かめていないこと
+
+- **実機での動作すべて。** Cognito でのログイン、トークンの交換と更新、ログアウト、API の呼び出し、S3 への署名付き POST、署名付き URL での表示は、テストの中の偽物でだけ確かめた
+- **ブラウザーでの見た目と操作。** 偽物の API での表示は jsdom のテストで確かめたが、実際のブラウザーでは開いていない(レイアウト、`<dialog>`、新しいタブでのファイルの表示)
+- **トークンのエンドポイントの CORS。** ブラウザーから `{cognitoDomain}/oauth2/token` を呼べる前提である
+- **グループへの追加の反映。** 「ログインし直す」は、手元のトークンを捨てて、認可からやり直す。これで新しいトークンにグループが入る前提である。更新(refresh)でも入るかは確かめていない
+- **署名付き POST の項目。** `upload.fields` に `Content-Type` が入っている前提で、画面からは項目を足さない
+- **アップロードに失敗したファイル。** `pending` のまま残り、5 個の上限に数えられる。消す API がないので、画面からは消せない
