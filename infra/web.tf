@@ -22,7 +22,8 @@ resource "aws_cloudfront_origin_access_control" "web" {
 }
 
 # 画面の応答に付けるヘッダー。トークンをブラウザーに置くので、読み込める先と送れる先を絞る。
-# 宛先をリソースの値で書くと、CloudFront との間で参照が循環するため、リージョンまでの形で書く
+# API の宛先は、リソースの値で書くと CloudFront との間で参照が循環するため、リージョンまでの形で書く。
+# Cognito と添付ファイルのバケットは、名前を local から組み立てて、その1つだけを許す
 resource "aws_cloudfront_response_headers_policy" "web" {
   name = "${var.name}-web"
 
@@ -34,8 +35,8 @@ resource "aws_cloudfront_response_headers_policy" "web" {
         "script-src 'self'",
         "style-src 'self' 'unsafe-inline'",
         "img-src 'self' data: blob:",
-        "connect-src 'self' https://*.execute-api.${var.region}.amazonaws.com https://*.auth.${var.region}.amazoncognito.com https://*.s3.${var.region}.amazonaws.com",
-        "form-action 'self' https://*.s3.${var.region}.amazonaws.com",
+        "connect-src 'self' https://*.execute-api.${var.region}.amazonaws.com https://${local.cognito_domain_prefix}.auth.${var.region}.amazoncognito.com https://${local.files_bucket_name}.s3.${var.region}.amazonaws.com",
+        "form-action 'self'",
         "frame-ancestors 'none'",
         "base-uri 'self'",
         "object-src 'none'",

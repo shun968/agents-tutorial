@@ -174,8 +174,9 @@ resource "aws_lambda_function" "tools" {
 
   environment {
     variables = {
-      FILES_BUCKET        = aws_s3_bucket.files.bucket
-      LIMIT_PDF_MAX_PAGES = tostring(var.limits.pdf_max_pages)
+      FILES_BUCKET         = aws_s3_bucket.files.bucket
+      LIMIT_PDF_MAX_PAGES  = tostring(var.limits.pdf_max_pages)
+      LIMIT_FILE_MAX_BYTES = tostring(var.limits.file_max_bytes)
     }
   }
 
@@ -186,7 +187,7 @@ data "aws_iam_policy_document" "tools" {
   statement {
     sid       = "FilesRead"
     actions   = ["s3:GetObject"]
-    resources = ["${aws_s3_bucket.files.arn}/*"]
+    resources = ["${aws_s3_bucket.files.arn}/threads/*"]
   }
 
   statement {
@@ -261,7 +262,7 @@ data "aws_iam_policy_document" "runtime" {
   statement {
     sid       = "FilesRead"
     actions   = ["s3:GetObject"]
-    resources = ["${aws_s3_bucket.files.arn}/*"]
+    resources = ["${aws_s3_bucket.files.arn}/threads/*"]
   }
 
   # 可観測性(公式ページの実行ロールの例に合わせる)
@@ -351,6 +352,8 @@ resource "aws_bedrockagentcore_agent_runtime" "main" {
     FILES_BUCKET        = aws_s3_bucket.files.bucket
     LIMIT_CODE_RUNS     = tostring(var.limits.code_runs_per_run)
     LIMIT_TOOL_CALLS    = tostring(var.limits.tool_calls_per_run)
+    LIMIT_MODEL_TURNS   = tostring(var.limits.model_turns_per_run)
+    LIMIT_TOTAL_TOKENS  = tostring(var.limits.total_tokens_per_run)
 
     # ワーカーが打ち切るより少し前に、エージェントが自分で終わる
     RUN_DEADLINE_SECONDS = tostring(var.run_timeout_seconds - 30)

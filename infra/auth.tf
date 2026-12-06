@@ -36,7 +36,7 @@ resource "aws_cognito_identity_provider" "google" {
 
 # 接頭辞つきのドメインは無料。独自ドメインは使わない
 resource "aws_cognito_user_pool_domain" "main" {
-  domain       = "${var.name}-${local.suffix}"
+  domain       = local.cognito_domain_prefix
   user_pool_id = aws_cognito_user_pool.main.id
 }
 
