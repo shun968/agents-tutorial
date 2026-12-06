@@ -128,7 +128,16 @@ export function createDb(connect: () => Promise<Conn>, opts: DbOptions = {}): Db
             await q.query('BEGIN');
             try {
               const result = await fn(q);
-              await q.query('COMMIT');
+              try {
+                await q.query('COMMIT');
+              } catch (err) {
+                // 並行するトランザクションが同じキーの行を先に作った場合、DSQL がコミットで
+                // 競合(40001)ではなく、一意性の違反(23505)を返すことがありうる。同じようにやり直す
+                if ((err as { code?: unknown } | null)?.code === '23505') {
+                  throw Object.assign(new Error('unique violation at commit', { cause: err }), { code: '40001' });
+                }
+                throw err;
+              }
               return result;
             } catch (err) {
               await q.query('ROLLBACK').catch(() => {});

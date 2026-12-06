@@ -3,7 +3,13 @@ import {
   CognitoIdentityProviderClient,
   ListUsersInGroupCommand,
 } from '@aws-sdk/client-cognito-identity-provider';
-import { DeleteObjectCommand, GetObjectCommand, HeadObjectCommand, type S3Client } from '@aws-sdk/client-s3';
+import {
+  CopyObjectCommand,
+  DeleteObjectCommand,
+  GetObjectCommand,
+  HeadObjectCommand,
+  type S3Client,
+} from '@aws-sdk/client-s3';
 import { SendMessageCommand, SQSClient } from '@aws-sdk/client-sqs';
 import { createPresignedPost } from '@aws-sdk/s3-presigned-post';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
@@ -25,6 +31,8 @@ export interface Aws {
   presignDownload(key: string, fileName: string): Promise<string>;
   // オブジェクトの大きさと ETag。なければ null
   objectInfo(key: string): Promise<{ size: number; etag: string } | null>;
+  // バケットの中でコピーする。etag は、コピー元がこの ETag のときだけコピーする条件
+  copyObject(fromKey: string, toKey: string, etag: string): Promise<void>;
   deleteObject(key: string): Promise<void>;
   enqueueRun(runId: string, threadId: string): Promise<void>;
   listGroupUsers(group: string): Promise<Member[]>;
@@ -77,6 +85,17 @@ export function createAws(config: Config, s3: S3Client): Aws {
         if (e.name === 'NotFound' || e.$metadata?.httpStatusCode === 404) return null;
         throw err;
       }
+    },
+
+    async copyObject(fromKey, toKey, etag) {
+      await s3.send(
+        new CopyObjectCommand({
+          Bucket: bucket,
+          Key: toKey,
+          CopySource: `${bucket}/${fromKey.split('/').map(encodeURIComponent).join('/')}`,
+          CopySourceIfMatch: etag,
+        }),
+      );
     },
 
     async deleteObject(key) {

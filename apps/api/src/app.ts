@@ -16,7 +16,7 @@ import type { Config } from './config';
 import { isUuid, type Db, type Queryable, type Row } from './db';
 import { HttpError, notFound } from './errors';
 import { checkFileLimit, checkRunLimits, checkThreadLimit, limitError } from './limits';
-import { threadPrefix } from './thread-deletion';
+import { threadPrefix, uploadKey } from './thread-deletion';
 import { failStaleRuns, staleRunError } from './stale-runs';
 import { jstDayStart, jstMonthKey, jstMonthStart } from './time';
 
@@ -24,7 +24,7 @@ export interface Deps {
   db: Db;
   aws: Aws;
   config: Config;
-  // S3 のファイル、記憶、行を消す(thread-deletion.ts)
+  // 行、S3 のファイル、記憶を消す(thread-deletion.ts)
   deleteThread(threadId: string): Promise<unknown>;
   now?: () => Date;
 }
@@ -336,13 +336,15 @@ export function createApp(deps: Deps) {
     }
 
     const id = randomUUID();
+    // エージェントが読む場所(s3_key)には、署名付き URL では書かせない。
+    // 画面は uploads/ に置き、完了のときに API がコピーする
     const key = threadPrefix(thread.id) + id;
     const { row, expiredKeys } = await db.tx(async (q) => {
       await lockThread(q, thread.id);
       // アップロードされないまま期限が切れた行は、数えずに消す(枠を埋め続けないようにする)
       const expired = await q.query(
         `DELETE FROM app.files WHERE thread_id = $1 AND status = 'pending' AND created_at < $2
-         RETURNING s3_key`,
+         RETURNING id, s3_key`,
         [thread.id, pendingExpiry()],
       );
       const files = await count(q, 'SELECT count(*)::int AS n FROM app.files WHERE thread_id = $1', [
@@ -355,13 +357,14 @@ export function createApp(deps: Deps) {
          VALUES ($1, $2, $3, $4, $5, $6, 'pending', $7, $8) RETURNING *`,
         [id, thread.id, name, contentType, sizeBytes, key, user.sub, now()],
       );
-      return { row: res.rows[0]!, expiredKeys: expired.rows.map((r) => r.s3_key as string) };
+      const expiredKeys = expired.rows.flatMap((r) => [uploadKey(thread.id, r.id), r.s3_key as string]);
+      return { row: res.rows[0]!, expiredKeys };
     });
-    // 消した行のキーに、オブジェクトだけが置かれていることがある。失敗しても、スレッドの削除で消える
+    // 消した行のファイルが、S3 に置かれていることがある。失敗しても、スレッドの削除で消える
     for (const expiredKey of expiredKeys) {
       await aws.deleteObject(expiredKey).catch((err) => console.error(err));
     }
-    const upload = await aws.presignUpload(key, contentType);
+    const upload = await aws.presignUpload(uploadKey(thread.id, id), contentType);
     return c.json({ file: toFile(row), upload });
   });
 
@@ -369,19 +372,25 @@ export function createApp(deps: Deps) {
     const { thread } = await requireAccess(c.get('user'), c.req.param('id'));
     const file = await findFile(thread.id, c.req.param('fileId'));
     if (file.status === 'ready') return c.json({ file: toFile(file) });
-    const info = await aws.objectInfo(file.s3_key);
-    if (info === null) {
+    const staging = uploadKey(thread.id, file.id);
+    const uploaded = await aws.objectInfo(staging);
+    if (uploaded === null) {
       throw new HttpError(409, 'file_not_uploaded', 'ファイルが、まだアップロードされていません。');
     }
+    // 署名付きの POST は、5 分の間もう一度使える。エージェントが読む場所へコピーして、
+    // そのあとの置き換えが届かないようにする。控えるのは、コピー先の大きさと ETag
+    await aws.copyObject(staging, file.s3_key, uploaded.etag);
+    const info = await aws.objectInfo(file.s3_key);
+    if (info === null) throw new Error('コピーしたファイルが見つからない');
+    // 並行する完了の呼び出しのうち、pending から変えられるのは1つだけ
     const res = await db.query(
-      // ETag を控える。署名付きの POST は 5 分の間もう一度使えるので、
-      // あとで中身が置き換えられていないかを、ワーカーが実行の前に確かめる
       `UPDATE app.files SET status = 'ready', size_bytes = $3, etag = $4
-        WHERE id = $1 AND thread_id = $2 RETURNING *`,
+        WHERE id = $1 AND thread_id = $2 AND status = 'pending' RETURNING *`,
       [file.id, thread.id, info.size, info.etag],
     );
-    if (!res.rows[0]) throw notFound();
-    return c.json({ file: toFile(res.rows[0]) });
+    await aws.deleteObject(staging).catch((err) => console.error(err));
+    // 先を越された場合は、いまの行を返す
+    return c.json({ file: toFile(res.rows[0] ?? (await findFile(thread.id, file.id))) });
   });
 
   app.get('/threads/:id/files/:fileId/url', async (c) => {

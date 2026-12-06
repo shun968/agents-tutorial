@@ -27,7 +27,8 @@ CREATE TABLE IF NOT EXISTS app.thread_members (
   PRIMARY KEY (thread_id, user_sub)
 );
 
--- S3 のキーは threads/{thread_id}/{id}
+-- s3_key は threads/{thread_id}/{id}(エージェントとツールが読む場所)。
+-- 画面からのアップロードは uploads/{thread_id}/{id} に置かれ、完了のときに API がここへコピーする
 CREATE TABLE IF NOT EXISTS app.files (
   id           uuid        PRIMARY KEY DEFAULT gen_random_uuid(),
   thread_id    uuid        NOT NULL,
@@ -38,7 +39,7 @@ CREATE TABLE IF NOT EXISTS app.files (
   status       text        NOT NULL CHECK (status IN ('pending', 'ready')),
   uploaded_by  text        NOT NULL,
   created_at   timestamptz NOT NULL DEFAULT now(),
-  -- アップロードの完了のときの S3 の ETag。ワーカーが実行の前に、置き換えられていないかを確かめる
+  -- 完了のときにコピーした先(s3_key)の ETag。ワーカーが実行の前に、置き換えられていないかを確かめる
   etag         text
 );
 

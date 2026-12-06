@@ -30,7 +30,8 @@ psql -f ../apps/db/roles.sql \
 
 - スキーマ `app` に、`threads`、`thread_members`、`files`、`runs`、`usage_runs`、`locks` を置く
 - `locks` と `threads.version` は、上限の判定のためのもの。DSQL が見つけるのは、同じ行への書き込みどうしの競合だけなので、API は数える前にこれらの行に書き込み、並行する呼び出しの片方をやり直させる
-- `files.etag` は、アップロードの完了のときの ETag。ワーカーが実行の前に、ファイルが置き換えられていないかを確かめる
+- `files.s3_key` は `threads/{thread_id}/{file_id}`。画面からのアップロードは `uploads/{thread_id}/{file_id}` に置かれ、完了のときに API がコピーする
+- `files.etag` は、コピーした先の ETag。ワーカーが実行の前に、いまのファイルと合っているかを確かめる
 - 行レベルセキュリティはない。「誰がどのスレッドを見てよいか」は、API の Lambda が判定する。データベースでは、ロールごとに触れるテーブルを絞るだけ
 - `api` は `usage_runs` を消せない。`worker` は、行を足せない(実行の状態の更新と、掃除の削除だけ)
 - 外部キーは使っていない。スレッドの削除は、アプリが子の行から順に消す

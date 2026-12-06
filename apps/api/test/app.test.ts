@@ -60,7 +60,8 @@ function fakeAws(): Aws {
       fields: { key, 'Content-Type': contentType },
     })),
     presignDownload: vi.fn(async () => 'https://s3.example/get'),
-    objectInfo: vi.fn(async () => ({ size: 123, etag: '"abc"' })),
+    objectInfo: vi.fn(async (key: string) => (key.startsWith('uploads/') ? { size: 123, etag: '"staged"' } : { size: 123, etag: '"final"' })),
+    copyObject: vi.fn(async () => {}),
     deleteObject: vi.fn(async () => {}),
     enqueueRun: vi.fn(async () => {}),
     listGroupUsers: vi.fn(async () => [
@@ -254,7 +255,7 @@ describe('スレッドとファイルの上限', () => {
 
   it('期限の切れた pending の行を消し、そのキーのオブジェクトも消す', async () => {
     const { call, deps, log } = setup((sql, params) => {
-      if (sql.startsWith('DELETE FROM app.files')) return [{ s3_key: `threads/${THREAD}/old` }];
+      if (sql.startsWith('DELETE FROM app.files')) return [{ id: 'old', s3_key: `threads/${THREAD}/old` }];
       if (sql.startsWith('INSERT INTO app.files')) {
         return [{ id: params[0], name: params[2], content_type: params[3], size_bytes: String(params[4]), status: 'pending', uploaded_by: params[6], created_at: params[7] }];
       }
@@ -264,7 +265,11 @@ describe('スレッドとファイルの上限', () => {
     expect(res.status).toBe(200);
     const { file, upload } = await res.json();
     expect(file).toMatchObject({ name: 'a.png', contentType: 'image/png', sizeBytes: 10, status: 'pending' });
-    expect(upload.fields.key).toBe(`threads/${THREAD}/${file.id}`);
+    // 署名付きの POST は、uploads/ の下だけに書ける。エージェントが読む threads/ には書けない
+    expect(upload.fields.key).toBe(`uploads/${THREAD}/${file.id}`);
+    const insert = log.find((l) => l.sql.startsWith('INSERT INTO app.files'));
+    expect(insert?.params[5]).toBe(`threads/${THREAD}/${file.id}`);
+    expect(deps.aws.deleteObject).toHaveBeenCalledWith(`uploads/${THREAD}/old`);
     expect(deps.aws.deleteObject).toHaveBeenCalledWith(`threads/${THREAD}/old`);
     // 10 分より前の pending が対象
     const expired = log.find((l) => l.sql.startsWith('DELETE FROM app.files'));
@@ -361,17 +366,62 @@ describe('止まったままの実行', () => {
 });
 
 describe('アップロードの完了', () => {
-  it('大きさと ETag を控える', async () => {
-    const { call, log } = setup((sql, params) => {
-      if (sql.startsWith('SELECT * FROM app.files WHERE id')) return [{ id: THREAD, s3_key: 'k', status: 'pending', created_at: NOW }];
-      if (sql.startsWith('UPDATE app.files')) return [{ id: THREAD, status: 'ready', size_bytes: '123', created_at: NOW }];
+  const FILE = '33333333-3333-4333-8333-333333333333';
+  const STAGING = `uploads/${THREAD}/${FILE}`;
+  const FINAL = `threads/${THREAD}/${FILE}`;
+  const pending = { id: FILE, s3_key: FINAL, status: 'pending', size_bytes: '1', created_at: NOW };
+  const ready = { ...pending, status: 'ready', size_bytes: '123' };
+
+  it('uploads/ から threads/ へコピーし、コピー先の大きさと ETag を控え、uploads/ の方を消す', async () => {
+    const { call, log, deps } = setup((sql, params) => {
+      if (sql.startsWith('SELECT * FROM app.files WHERE id')) return [pending];
+      if (sql.startsWith('UPDATE app.files')) return [ready];
       return base(sql, params);
     });
-    const res = await call('POST', `/threads/${THREAD}/files/${THREAD}/complete`, member);
+    const res = await call('POST', `/threads/${THREAD}/files/${FILE}/complete`, member);
     expect((await res.json()).file).toMatchObject({ status: 'ready', sizeBytes: 123 });
+    // コピー元の ETag を条件にして、確かめたものだけをコピーする
+    expect(deps.aws.copyObject).toHaveBeenCalledWith(STAGING, FINAL, '"staged"');
     const update = log.find((l) => l.sql.startsWith('UPDATE app.files'));
-    expect(update?.sql).toContain('etag = $4');
-    expect(update?.params).toEqual([THREAD, THREAD, 123, '"abc"']);
+    expect(update?.sql).toContain("AND status = 'pending'");
+    expect(update?.params).toEqual([FILE, THREAD, 123, '"final"']);
+    expect(deps.aws.deleteObject).toHaveBeenCalledWith(STAGING);
+  });
+
+  it('並行する完了に先を越されたら、いまの行を返す', async () => {
+    let selects = 0;
+    const { call } = setup((sql, params) => {
+      if (sql.startsWith('SELECT * FROM app.files WHERE id')) return [++selects === 1 ? pending : ready];
+      if (sql.startsWith('UPDATE app.files')) return [];
+      return base(sql, params);
+    });
+    const res = await call('POST', `/threads/${THREAD}/files/${FILE}/complete`, member);
+    expect(res.status).toBe(200);
+    expect((await res.json()).file).toMatchObject({ status: 'ready', sizeBytes: 123 });
+  });
+
+  it('ready になったあとは、コピーし直さない(置き換えが届かない)', async () => {
+    const { call, deps } = setup((sql, params) =>
+      sql.startsWith('SELECT * FROM app.files WHERE id') ? [ready] : base(sql, params));
+    expect((await call('POST', `/threads/${THREAD}/files/${FILE}/complete`, member)).status).toBe(200);
+    expect(deps.aws.copyObject).not.toHaveBeenCalled();
+    expect(deps.aws.objectInfo).not.toHaveBeenCalled();
+  });
+
+  it('アップロードされていなければ 409', async () => {
+    const { call, deps } = setup((sql, params) =>
+      sql.startsWith('SELECT * FROM app.files WHERE id') ? [pending] : base(sql, params));
+    deps.aws.objectInfo = vi.fn(async () => null);
+    const res = await call('POST', `/threads/${THREAD}/files/${FILE}/complete`, member);
+    expect(res.status).toBe(409);
+    expect(deps.aws.copyObject).not.toHaveBeenCalled();
+  });
+
+  it('表示用の URL は、threads/ の方を指す', async () => {
+    const { call, deps } = setup((sql, params) =>
+      sql.startsWith('SELECT * FROM app.files WHERE id') ? [{ ...ready, name: 'a.pdf' }] : base(sql, params));
+    expect((await call('GET', `/threads/${THREAD}/files/${FILE}/url`, member)).status).toBe(200);
+    expect(deps.aws.presignDownload).toHaveBeenCalledWith(FINAL, 'a.pdf');
   });
 });
 

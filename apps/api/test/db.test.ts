@@ -57,6 +57,28 @@ describe('createDb', () => {
     expect(log).toEqual(['BEGIN', 'INSERT 1', 'COMMIT', 'ROLLBACK', 'BEGIN', 'INSERT 1', 'COMMIT']);
   });
 
+  it('コミットでの一意性の違反(23505)も、競合としてやり直す', async () => {
+    const log: string[] = [];
+    let commits = 0;
+    const dup = () => Object.assign(new Error('duplicate key'), { code: '23505', severity: 'ERROR' });
+    const db = createDb(async () => fakeConn(log, (sql) => (sql === 'COMMIT' && ++commits === 1 ? dup() : undefined)), { sleep: noSleep });
+    let runs = 0;
+    await db.tx(async (q) => {
+      runs++;
+      await q.query('INSERT lock');
+    });
+    expect(runs).toBe(2);
+    expect(log).toEqual(['BEGIN', 'INSERT lock', 'COMMIT', 'ROLLBACK', 'BEGIN', 'INSERT lock', 'COMMIT']);
+  });
+
+  it('文の途中の一意性の違反は、やり直さずに投げる', async () => {
+    const dup = Object.assign(new Error('duplicate key'), { code: '23505', severity: 'ERROR' });
+    const db = createDb(async () => fakeConn([], (sql) => (sql === 'INSERT x' ? dup : undefined)), { sleep: noSleep });
+    let runs = 0;
+    await expect(db.tx(async (q) => { runs++; await q.query('INSERT x'); })).rejects.toMatchObject({ code: '23505' });
+    expect(runs).toBe(1);
+  });
+
   it('fn のエラーはロールバックして、そのまま投げる', async () => {
     const log: string[] = [];
     const db = createDb(async () => fakeConn(log), { sleep: noSleep });
