@@ -4,8 +4,8 @@
 # VS Code の Dev Containers からは開かない(ホストの認証情報への経路が追加されるため)。
 #   起動:   docker compose -f container/compose.yaml up -d --build
 #   入る:   docker compose -f container/compose.yaml exec agent bash
-#   確認:   docker compose -f container/compose.yaml exec agent \
-#             bash container/verify.sh
+#   確認:   docker compose -f container/compose.yaml exec -T agent \
+#             bash -s < container/verify.sh
 #   止める: docker compose -f container/compose.yaml down
 
 name: agents-tutorial-egress
@@ -16,7 +16,8 @@ services:
       context: agent
     user: vscode
     working_dir: /workspaces/agents-tutorial
-    command: sleep infinity
+    # 初回だけ、ホストのリポジトリをコンテナ専用の volume へ clone してから待機する
+    command: bash -c "seed-repo && exec sleep infinity"
     init: true
     # 内部ネットワークだけにつなぐ。外への経路がなく、出口は proxy だけになる。
     # 通信の規則をコンテナ内で操作しないため、NET_ADMIN / NET_RAW は付けない
@@ -51,17 +52,13 @@ services:
       - systempaths=unconfined
       - no-new-privileges:true
     volumes:
-      - ..:/workspaces/agents-tutorial
-      # 境界を決めるファイルの原本(許可ドメイン、管理設定、この compose.yaml)は、
-      # コンテナの中から書き換えられないようにする。変更はホスト側で行う
-      - .:/workspaces/agents-tutorial/container:ro
-      # git のフックはホストで git を実行したときにホスト側で動くため、
-      # コンテナの中から置けないようにする
-      - ../.git/hooks:/workspaces/agents-tutorial/.git/hooks:ro
-      # git の設定も同じ理由で書き換えられないようにする(core.hooksPath などで
-      # ホスト側で動くコマンドを指定できるため)。remote や user の設定はホスト側で行う。
-      # ホスト側で設定を変えたら、コンテナを作り直して反映する
-      - ../.git/config:/workspaces/agents-tutorial/.git/config:ro
+      # 作業用のリポジトリ(作業ツリーと .git)は、コンテナ専用の volume に置く。
+      # ホストの作業ツリーは渡さない。境界を決めるファイルの原本(container/)、
+      # ホストの .git のフックと設定、git 管理外のファイル(.env など)に、コンテナから届かなくなる
+      - workspace:/workspaces/agents-tutorial
+      # 上の volume を初回に clone で作るときの元。以降は、ホストのコミットを
+      # コンテナへ取り込む経路(remote 名は host)になる。読み取り専用
+      - ../.git:/mnt/host-git:ro
       # 認証情報はコンテナ専用のものを volume に保持する。ホストの ~/.claude などは持ち込まない
       - claude:/home/vscode/.claude
       - codex:/home/vscode/.codex
@@ -91,3 +88,6 @@ volumes:
     name: agents-tutorial-codex
   gh:
     name: agents-tutorial-gh
+  # コンテナ専用の作業用リポジトリ。消すと、次の起動時にホストのリポジトリから clone し直す
+  workspace:
+    name: agents-tutorial-workspace
