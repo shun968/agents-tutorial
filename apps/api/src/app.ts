@@ -1,11 +1,11 @@
-// HTTP API。API Gateway が ID トークンを検証したあとに呼ばれる
+// HTTP の API。CloudFront の後ろの、Lambda の関数 URL で動く。経路は /api の下。
+// ID トークンは、ここで検証する(X-Id-Token ヘッダー)
 import { randomUUID } from 'node:crypto';
 import { Hono } from 'hono';
 import {
   allowedGroupsOf,
   getThreadAccess,
   identityFromClaims,
-  isIdToken,
   isInvited,
   type Identity,
   type ThreadAccess,
@@ -19,19 +19,21 @@ import { HttpError, notFound } from './errors';
 import { checkFileLimit, checkRunLimits, checkThreadLimit, limitError } from './limits';
 import { threadPrefix, uploadKey } from './thread-deletion';
 import { failStaleRuns, staleRunError } from './stale-runs';
+import type { TokenVerifier } from './token';
 import { jstDayStart, jstMonthKey, jstMonthStart } from './time';
 
 export interface Deps {
   db: Db;
   aws: Aws;
   config: Config;
+  // ID トークンの検証(token.ts)。正しくなければ投げる。準備ができない間も投げる
+  verifyToken: TokenVerifier;
   // 行、S3 のファイル、記憶を消す(thread-deletion.ts)
   deleteThread(threadId: string): Promise<unknown>;
   now?: () => Date;
 }
 
 type Env = {
-  Bindings: { event?: { requestContext?: { authorizer?: { jwt?: { claims?: unknown } } } } };
   Variables: { user: Identity };
 };
 
@@ -98,7 +100,8 @@ export function createApp(deps: Deps) {
   const { db, aws, config } = deps;
   const limits = config.limits;
   const now = deps.now ?? (() => new Date());
-  const app = new Hono<Env>();
+  // 関数 URL には、/api を含む経路が届く
+  const app = new Hono<Env>().basePath('/api');
   const pendingExpiry = () => new Date(now().getTime() - PENDING_EXPIRY_MINUTES * 60_000);
 
   app.onError((err, c) => {
@@ -111,12 +114,24 @@ export function createApp(deps: Deps) {
 
   app.notFound((c) => c.json({ error: 'not_found', message: '見つかりません。' }, 404));
 
+  // すべての経路で、最初に ID トークンを検証する。
+  // Authorization ヘッダーは使わない(CloudFront が、関数 URL への署名で上書きする)。
+  // ない、正しくない、期限切れは、どれも 401。理由は返さない
+  async function verifiedClaims(token: string | undefined): Promise<Record<string, unknown>> {
+    const unauthorized = () => new HttpError(401, 'unauthorized', '認証が必要です。');
+    if (!token) throw unauthorized();
+    try {
+      return await deps.verifyToken(token);
+    } catch (err) {
+      // トークンそのものは、記録しない
+      console.warn('ID トークンを検証できなかった', (err as { name?: string }).name ?? 'Error');
+      throw unauthorized();
+    }
+  }
+
   // 招待されていない利用者は、DSQL に触る前に、ここで断る
   app.use('*', async (c, next) => {
-    const claims = c.env?.event?.requestContext?.authorizer?.jwt?.claims;
-    if (!isIdToken(claims)) {
-      throw new HttpError(401, 'invalid_token', 'ID トークンで呼び出してください。ログインし直してください。');
-    }
+    const claims = await verifiedClaims(c.req.header('x-id-token'));
     const user = identityFromClaims(claims);
     if (!user || !isInvited(user.groups, config.allowedGroups)) {
       throw new HttpError(

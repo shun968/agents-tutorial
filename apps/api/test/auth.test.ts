@@ -3,7 +3,6 @@ import {
   decideRole,
   getThreadAccess,
   identityFromClaims,
-  isIdToken,
   isInvited,
   parseGroups,
 } from '../src/auth';
@@ -54,15 +53,6 @@ describe('identityFromClaims', () => {
   it('sub がなければ null', () => {
     expect(identityFromClaims({ email: 'a@example.com' })).toBeNull();
     expect(identityFromClaims(undefined)).toBeNull();
-  });
-});
-
-describe('isIdToken', () => {
-  it('token_use が id のときだけ true', () => {
-    expect(isIdToken({ sub: 's1', token_use: 'id' })).toBe(true);
-    expect(isIdToken({ sub: 's1', token_use: 'access' })).toBe(false);
-    expect(isIdToken({ sub: 's1' })).toBe(false);
-    expect(isIdToken(undefined)).toBe(false);
   });
 });
 
