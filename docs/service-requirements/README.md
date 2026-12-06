@@ -268,5 +268,3 @@ flowchart TB
 - [Bedrock: Claude Haiku 5.5 のモデルカード](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-anthropic-claude-haiku-5-5.md)
 - [Anthropic: Pricing](https://platform.claude.com/docs/en/about-claude/pricing)
 - Terraform AWS プロバイダーのドキュメント([hashicorp/terraform-provider-aws](https://github.com/hashicorp/terraform-provider-aws/tree/main/website/docs/r)): `bedrockagentcore_agent_runtime`、`bedrockagentcore_agent_runtime_endpoint`、`bedrockagentcore_gateway`、`bedrockagentcore_gateway_target`、`bedrockagentcore_memory`、`bedrockagentcore_code_interpreter`、`bedrockagentcore_workload_identity`、`dsql_cluster`
-
-AgentCore を SaaS として提供する場合の要件は、[AgentCore を組み込んだサービス](../agentcore-requirements/README.md)にまとめてある。
