@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { parseAgentResponse, invokeAgent, stopSession } from '../src/agent';
+import { MAX_TOKENS_PER_RUN, parseAgentResponse, parseUsage, invokeAgent, stopSession } from '../src/agent';
 import type { Db } from '../src/db';
 import { processRun, type RunDeps } from '../src/run';
 
@@ -108,6 +108,37 @@ describe('processRun', () => {
     expect(log.at(-1)?.params[1]).toBe('succeeded');
   });
 
+  it('エージェントが報告したトークン数を、成功でも失敗でも、利用量の行に書く', async () => {
+    for (const outcome of [
+      { result: 'ok', usage: { inputTokens: 1200, outputTokens: 34 } },
+      { error: '時間切れ', usage: { inputTokens: 1200, outputTokens: 34 } },
+    ]) {
+      const { deps, log } = setup(queued, outcome);
+      expect(await processRun(deps, { runId: RUN, threadId: THREAD })).toBe('result' in outcome ? 'succeeded' : 'failed');
+      const usage = log.find((l) => l.sql.startsWith('UPDATE app.usage_runs'));
+      expect(usage?.sql).toBe('UPDATE app.usage_runs SET input_tokens = $2, output_tokens = $3 WHERE run_id = $1');
+      expect(usage?.params).toEqual([RUN, 1200, 34]);
+    }
+  });
+
+  it('報告がなければ、利用量の行に触らない(見込みの額で数えられる)', async () => {
+    const { deps, log } = setup(queued, { error: '時間切れになりました' });
+    await processRun(deps, { runId: RUN, threadId: THREAD });
+    expect(log.some((l) => l.sql.startsWith('UPDATE app.usage_runs'))).toBe(false);
+  });
+
+  it('トークン数を書けなくても、実行は失敗にしない', async () => {
+    const { deps, log } = setup((sql, params) => {
+      if (sql.startsWith('UPDATE app.usage_runs')) throw new Error('db down');
+      return queued(sql, params);
+    }, { result: 'ok', usage: { inputTokens: 1, outputTokens: 2 } });
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    expect(await processRun(deps, { runId: RUN, threadId: THREAD })).toBe('succeeded');
+    expect(log.at(-1)?.params.slice(0, 3)).toEqual([RUN, 'succeeded', 'ok']);
+    expect(errors).toHaveBeenCalled();
+    errors.mockRestore();
+  });
+
   it('先に失敗として閉じられていた実行では、記憶を消さない', async () => {
     let updates = 0;
     const { deps } = setup((sql, params) => {
@@ -183,6 +214,34 @@ describe('parseAgentResponse', () => {
     expect(parseAgentResponse('')).toHaveProperty('error');
     expect(parseAgentResponse('<html>')).toHaveProperty('error');
     expect(parseAgentResponse('{"other":1}')).toHaveProperty('error');
+  });
+});
+
+describe('usage の読み取り', () => {
+  it('result にも error にも付く', () => {
+    expect(parseAgentResponse('{"result":"a","usage":{"input_tokens":10,"output_tokens":2}}')).toEqual({ result: 'a', usage: { inputTokens: 10, outputTokens: 2 } });
+    expect(parseAgentResponse('{"error":"x","usage":{"input_tokens":0,"output_tokens":0}}')).toEqual({ error: 'x', usage: { inputTokens: 0, outputTokens: 0 } });
+  });
+  it('形が違う usage は無視する(結果はそのまま)', () => {
+    for (const bad of [
+      null, 'x', 5, [], {},
+      { input_tokens: 1 },
+      { input_tokens: -1, output_tokens: 1 },
+      { input_tokens: 1.5, output_tokens: 1 },
+      { input_tokens: '10', output_tokens: 1 },
+      { input_tokens: 1e300, output_tokens: 1 },
+      { input_tokens: null, output_tokens: 1 },
+    ]) {
+      expect([bad, parseUsage(bad)]).toEqual([bad, undefined]);
+      expect(parseAgentResponse(JSON.stringify({ result: 'a', usage: bad }))).toEqual({ result: 'a' });
+    }
+  });
+  it('ありえない大きさは、頭打ちにする', () => {
+    expect(parseUsage({ input_tokens: MAX_TOKENS_PER_RUN + 1, output_tokens: 9_000_000_000_000 })).toEqual({
+      inputTokens: MAX_TOKENS_PER_RUN,
+      outputTokens: MAX_TOKENS_PER_RUN,
+    });
+    expect(parseUsage({ input_tokens: MAX_TOKENS_PER_RUN, output_tokens: 1 })).toEqual({ inputTokens: MAX_TOKENS_PER_RUN, outputTokens: 1 });
   });
 });
 

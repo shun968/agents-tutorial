@@ -9,6 +9,10 @@ import { connectDsql, createDb } from './db';
 import { deleteThread } from './thread-deletion';
 
 const config = loadConfig(process.env);
+if (!config.cost) {
+  // 画面の表示は続けられるように、起動は止めない。新しい指示だけを断る
+  console.error('費用の上限の環境変数(LIMIT_MONTHLY_COST_USD、PRICE_*、COST_*)が正しくない。新しい指示を受け付けない');
+}
 const db = createDb(() => connectDsql(config.dsqlEndpoint, config.dsqlRole, config.region));
 const s3 = new S3Client({});
 const agentcore = new BedrockAgentCoreClient({});

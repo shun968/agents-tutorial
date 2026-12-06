@@ -1,4 +1,5 @@
 // 環境変数(Terraform が設定する)を読む
+import { loadCostConfig, type CostConfig } from './cost';
 import { loadLimits, type Limits } from './limits';
 
 export interface Config {
@@ -11,6 +12,8 @@ export interface Config {
   memoryId: string;
   region: string;
   limits: Limits;
+  // 月の費用の上限と単価。読めなければ null(新しい指示を受け付けない)
+  cost: CostConfig | null;
 }
 
 export function loadConfig(env: Record<string, string | undefined>): Config {
@@ -32,5 +35,6 @@ export function loadConfig(env: Record<string, string | undefined>): Config {
     memoryId: need('MEMORY_ID'),
     region: need('AWS_REGION'),
     limits: loadLimits(env),
+    cost: loadCostConfig(env),
   };
 }

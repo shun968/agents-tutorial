@@ -24,6 +24,7 @@ Terraform の変数 `api_zip` に、`dist/lambda.zip` のパスを渡す。
 | `src/app.ts` | すべての経路。招待の確認、入力の確認、上限の判定 |
 | `src/auth.ts` | グループのクレームの読み取りと、`getThreadAccess`(スレッドを見てよいかの判定。ここ1か所) |
 | `src/limits.ts`、`src/time.ts` | 上限の判定と、日本時間の日・月の区切り |
+| `src/cost.ts` | 月の費用の見積もりと、上限での停止 |
 | `src/aws.ts` | S3 の署名付き URL、SQS、Cognito |
 | `src/db.ts` | DSQL への接続と、競合(40001)のやり直し。`apps/worker` と同じ内容 |
 | `src/thread-deletion.ts` | スレッドの削除。`apps/worker` と同じ内容 |
@@ -43,6 +44,12 @@ Terraform の変数 `api_zip` に、`dist/lambda.zip` のパスを渡す。
   - ファイルと共有の追加: スレッドの行(`version`)。並行する削除とも競合するので、消えたスレッドに行が残らない
   - `SELECT ... FOR UPDATE` には頼っていない。ロックの行は、`UPDATE` して、なければ `INSERT` する(`ON CONFLICT` は使っていない)。並行して作られて主キーが重なった場合(23505)も、競合としてやり直す
   - 月の行は全員で共通なので、指示の受け付けは、同時には1つずつしか通らない。この規模では問題にならない
+- **月の費用の上限。** 今月(日本時間)の見積もりが `LIMIT_MONTHLY_COST_USD` を超えるなら、新しい指示を 429 `limit_monthly_cost` で断る。スレッドや結果を見ることは、そのままできる
+  - 見積もりは、今月の `usage_runs` の行の合計。トークン数が記録された行は「入力 × `PRICE_INPUT_PER_MTOK_USD` + 出力 × `PRICE_OUTPUT_PER_MTOK_USD`(100 万トークンあたり)+ `COST_PER_RUN_OVERHEAD_USD`」、記録のない行(待ち、実行中、途中で止まった、時間切れ)は `COST_RESERVE_PER_RUN_USD`
+  - 指示の受け付けでは、ほかの上限と同じトランザクションの中で、月のロックの行に書き込んだあとに、この指示の見込みの額を足して比べる。ちょうど上限なら受け付け、超えるなら断る
+  - `GET /me` の `usage.monthlyCostStopped` は、いまの見積もりが上限以上のときに true。金額は返さない
+  - 金額は、10^-12 ドル単位の整数(BigInt)で計算する。小数は使わない
+  - 5 つの環境変数のどれかが欠けているか、0 以上の 10 進の数(小数点以下 6 桁まで)でなければ、停止として扱う(新しい指示を断り、`monthlyCostStopped` は true)。Lambda の起動は止めない
 - `GET /threads/:id` は、止まったままの実行(開始から 10 分を過ぎた `running`、作成から 6 時間を過ぎた `queued`)があれば、`failed` にしてから返す
 - **アップロードは、2つの場所を使う。** 署名付きの POST は 5 分の間もう一度使えるので、エージェントが読む場所に直接は書かせない
   - 署名付きの POST が書けるのは `uploads/{thread_id}/{file_id}` だけ(大きさ、種類、キーの条件は同じ)

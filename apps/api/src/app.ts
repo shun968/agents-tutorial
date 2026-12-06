@@ -13,6 +13,7 @@ import {
 } from './auth';
 import type { Aws, Member } from './aws';
 import type { Config } from './config';
+import { isMonthlyCostStopped, readMonthUsage, wouldExceedMonthlyCost } from './cost';
 import { isUuid, type Db, type Queryable, type Row } from './db';
 import { HttpError, notFound } from './errors';
 import { checkFileLimit, checkRunLimits, checkThreadLimit, limitError } from './limits';
@@ -219,6 +220,11 @@ export function createApp(deps: Deps) {
     const threads = await count(db, 'SELECT count(*)::int AS n FROM app.threads WHERE owner_sub = $1', [
       user.sub,
     ]);
+    // 金額は返さない。止まっているかどうかだけを返す
+    const monthlyCostStopped = isMonthlyCostStopped(
+      await readMonthUsage(db, jstMonthStart(now())),
+      config.cost,
+    );
     return c.json({
       sub: user.sub,
       email: user.email,
@@ -229,6 +235,7 @@ export function createApp(deps: Deps) {
         dailyLimit: limits.dailyRunsPerUser,
         threads,
         threadLimit: limits.threadsPerUser,
+        monthlyCostStopped,
       },
     });
   });
@@ -421,6 +428,8 @@ export function createApp(deps: Deps) {
       await lockThread(q, thread.id, at);
       await bumpLock(q, `user:${user.sub}`);
       await bumpLock(q, `month:${jstMonthKey(at)}`);
+      // 今月の usage_runs の集計(件数と、記録されたトークン数)
+      const month = await readMonthUsage(q, jstMonthStart(at));
       const over = checkRunLimits(
         {
           threadRuns: await count(q, 'SELECT count(*)::int AS n FROM app.runs WHERE thread_id = $1', [
@@ -431,13 +440,14 @@ export function createApp(deps: Deps) {
             'SELECT count(*)::int AS n FROM app.usage_runs WHERE user_sub = $1 AND created_at >= $2',
             [user.sub, jstDayStart(at)],
           ),
-          monthlyRuns: await count(q, 'SELECT count(*)::int AS n FROM app.usage_runs WHERE created_at >= $1', [
-            jstMonthStart(at),
-          ]),
+          monthlyRuns: Number(month.runs),
         },
         limits,
       );
       if (over) throw limitError(over, limits);
+      // 月の費用の見積もり。この指示の見込みの額を足して、上限を超えるなら断る。
+      // 月のロックの行に書き込んだあとなので、並行する指示とは、片方がやり直しになる
+      if (wouldExceedMonthlyCost(month, config.cost)) throw limitError('limit_monthly_cost', limits);
       const res = await q.query(
         `INSERT INTO app.runs (id, thread_id, sender_sub, sender_name, instruction, status, created_at)
          VALUES ($1, $2, $3, $4, $5, 'queued', $6) RETURNING *`,

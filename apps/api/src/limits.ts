@@ -30,6 +30,7 @@ export function loadLimits(env: Record<string, string | undefined>): Limits {
 export type LimitCode =
   | 'limit_daily_runs'
   | 'limit_monthly_runs'
+  | 'limit_monthly_cost'
   | 'limit_thread_runs'
   | 'limit_threads'
   | 'limit_files';
@@ -61,6 +62,7 @@ export function limitError(code: LimitCode, limits: Limits): HttpError {
     limit_thread_runs: `1つのスレッドで送れる指示は ${limits.runsPerThread} 回までです。続きは新しいスレッドで行ってください。`,
     limit_daily_runs: `1日に送れる指示は ${limits.dailyRunsPerUser} 回までです。明日また試してください。`,
     limit_monthly_runs: '今月の全体の上限に達したため、新しい指示を受け付けていません。',
+    limit_monthly_cost: '今月の費用の上限に達したため、新しい指示を受け付けていません。来月になると再開します。',
     limit_threads: `持てるスレッドは ${limits.threadsPerUser} 個までです。不要なスレッドを削除してください。`,
     limit_files: `1つのスレッドに置けるファイルは ${limits.filesPerThread} 個までです。`,
   };
