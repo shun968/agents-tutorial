@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { nextPollDelay, POLL_INTERVAL_MS, POLL_MAX_INTERVAL_MS } from './limits';
 import { costStop, detectContentType, isCostStopCode, MAX_FILE_BYTES, validateFile } from './limits';
 
 describe('ファイルの確認', () => {
@@ -36,5 +37,21 @@ describe('費用の上限', () => {
     expect(isCostStopCode('limit_monthly_cost')).toBe(true);
     expect(isCostStopCode('limit_user_monthly_cost')).toBe(true);
     expect(isCostStopCode('limit_monthly_runs')).toBe(false);
+  });
+});
+
+describe('読み直しの間隔', () => {
+  it('制限されている間は倍に延ばし、30 秒で止める', () => {
+    let d = POLL_INTERVAL_MS;
+    const seen: number[] = [];
+    for (let i = 0; i < 6; i++) seen.push((d = nextPollDelay(d, 'blocked')));
+    expect(seen).toEqual([6000, 12_000, 24_000, 30_000, 30_000, 30_000]);
+    expect(POLL_MAX_INTERVAL_MS).toBe(30_000);
+  });
+
+  it('成功したら元に戻し、ほかの失敗では変えない', () => {
+    expect(nextPollDelay(24_000, 'ok')).toBe(3000);
+    expect(nextPollDelay(24_000, 'other')).toBe(24_000);
+    expect(nextPollDelay(3000, 'other')).toBe(3000);
   });
 });

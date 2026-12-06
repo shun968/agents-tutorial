@@ -7,6 +7,17 @@ export const MAX_RUNS_PER_THREAD = 10;
 export const MAX_TITLE_LENGTH = 100;
 export const MAX_INSTRUCTION_LENGTH = 4000;
 export const POLL_INTERVAL_MS = 3000;
+export const POLL_MAX_INTERVAL_MS = 30_000;
+
+// 定期的な読み直しの結果。blocked は、API の手前(CloudFront と WAF)で制限されたとき
+export type PollOutcome = 'ok' | 'blocked' | 'other';
+
+// 次の読み直しまでの間隔。制限されている間は倍に延ばし(30 秒まで)、成功したら元に戻す
+export function nextPollDelay(current: number, outcome: PollOutcome): number {
+  if (outcome === 'blocked') return Math.min(current * 2, POLL_MAX_INTERVAL_MS);
+  if (outcome === 'ok') return POLL_INTERVAL_MS;
+  return current;
+}
 
 // 費用の上限で、新しい指示が止まっているか。'global' は全体、'user' はこの利用者だけ。
 // 項目がない応答は、止まっていない扱いにする。両方なら、全体のほうだけを伝える

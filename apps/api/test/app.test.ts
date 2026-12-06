@@ -12,6 +12,7 @@ const NOW = new Date('2026-12-06T03:00:00Z');
 const config: Config = {
   allowedGroups: ['members'],
   userPoolId: 'pool',
+  userPoolClientIdParam: '/file-checker/client-id',
   dsqlEndpoint: 'example.dsql.ap-northeast-1.on.aws',
   dsqlRole: 'api',
   filesBucket: 'bucket',
@@ -80,20 +81,28 @@ function fakeAws(): Aws {
   };
 }
 
+// 検証の代わり。トークンは、クレームの JSON を符号化しただけのもの(本物の検証は token.test.ts)
+const fakeToken = (claims: unknown) => Buffer.from(JSON.stringify(claims)).toString('base64url');
+const fakeVerify = vi.fn(async (token: string) => {
+  const claims = JSON.parse(Buffer.from(token, 'base64url').toString());
+  if (claims.invalid) throw new Error('invalid token');
+  return claims as Record<string, unknown>;
+});
+
 function setup(handler: Handler, cfg: Config = config) {
   const { db, log } = fakeDb(handler);
-  const deps: Deps = { db, aws: fakeAws(), config: cfg, deleteThread: vi.fn(async () => {}), now: () => NOW };
+  const deps: Deps = { db, aws: fakeAws(), config: cfg, verifyToken: fakeVerify, deleteThread: vi.fn(async () => {}), now: () => NOW };
   const app = createApp(deps);
+  // 経路は /api の下。トークンは X-Id-Token ヘッダーで渡す(claims が undefined なら、付けない)
   const call = (method: string, path: string, claims: unknown, body?: unknown) =>
-    app.request(
-      path,
-      {
-        method,
-        headers: body === undefined ? undefined : { 'content-type': 'application/json' },
-        body: body === undefined ? undefined : JSON.stringify(body),
+    app.request(`/api${path}`, {
+      method,
+      headers: {
+        ...(claims === undefined ? {} : { 'x-id-token': fakeToken(claims) }),
+        ...(body === undefined ? {} : { 'content-type': 'application/json' }),
       },
-      { event: { requestContext: { authorizer: { jwt: { claims } } } } },
-    );
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
   return { deps, log, call };
 }
 
@@ -126,14 +135,34 @@ describe('招待の確認', () => {
     expect(log).toHaveLength(0);
   });
 
-  it('ID トークンでなければ(アクセストークンなど)、DSQL に触る前に 401', async () => {
+  it('トークンがない、検証を通らない呼び出しは、DSQL に触る前に 401。理由は返さない', async () => {
     const { call, log } = setup(base);
-    for (const claims of [{ ...owner, token_use: 'access' }, { ...owner, token_use: undefined }, undefined]) {
-      const res = await call('GET', '/me', claims);
-      expect(res.status).toBe(401);
-      expect((await res.json()).error).toBe('invalid_token');
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    for (const claims of [undefined, { ...owner, invalid: true }]) {
+      for (const [method, path] of [['GET', '/me'], ['GET', `/threads/${THREAD}`], ['POST', '/threads'], ['GET', '/nothing']]) {
+        const res = await call(method!, path!, claims, method === 'POST' ? { title: 'a' } : undefined);
+        expect(res.status).toBe(401);
+        expect(await res.json()).toEqual({ error: 'unauthorized', message: '認証が必要です。' });
+      }
     }
     expect(log).toHaveLength(0);
+  });
+
+  it('Authorization ヘッダーは見ない(CloudFront が上書きする)', async () => {
+    const { deps } = setup(base);
+    const app = createApp(deps);
+    const res = await app.request('/api/me', { headers: { authorization: `Bearer ${fakeToken(owner)}` } });
+    expect(res.status).toBe(401);
+  });
+
+  it('/api の外の経路と、知らない経路は 404 の JSON', async () => {
+    const { deps, call } = setup(base);
+    const outside = await createApp(deps).request('/me', { headers: { 'x-id-token': fakeToken(owner) } });
+    expect(outside.status).toBe(404);
+    expect((await outside.json()).error).toBe('not_found');
+    const unknown = await call('GET', '/nothing', owner);
+    expect(unknown.status).toBe(404);
+    expect((await unknown.json()).error).toBe('not_found');
   });
 
   it('配列のクレームでも通る', async () => {
@@ -141,6 +170,34 @@ describe('招待の確認', () => {
     const res = await call('GET', '/me', { ...owner, 'cognito:groups': ['members'] });
     expect(res.status).toBe(200);
     expect(await res.json()).toMatchObject({ sub: 'owner', groups: ['members'], usage: { dailyLimit: 10, threadLimit: 20 } });
+  });
+});
+
+describe('Cache-Control', () => {
+  it('すべての応答に no-store を付ける(成功、204、エラー、401、403、404、429、500、/api の外)', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const { call, deps } = setup((sql, params) => {
+      if (sql.includes('count(*)') && sql.includes('app.threads')) return [{ n: 20 }];
+      if (sql.includes('app.thread_members') && sql.startsWith('SELECT user_sub')) throw new Error('db down');
+      return base(sql, params);
+    });
+    const responses: [number, Response][] = [
+      [200, await call('GET', '/users', owner)],
+      [204, await call('DELETE', `/threads/${THREAD}`, owner)],
+      [400, await call('POST', '/threads', owner, { title: '' })],
+      [401, await call('GET', '/me', undefined)],
+      [403, await call('GET', '/me', { sub: 'x' })],
+      [404, await call('GET', `/threads/${THREAD}`, stranger)],
+      [404, await call('GET', '/nothing', owner)],
+      [404, await createApp(deps).request('/outside')],
+      [429, await call('POST', '/threads', owner, { title: 'a' })],
+      [500, await call('GET', `/threads/${THREAD}`, owner)],
+    ];
+    for (const [status, res] of responses) {
+      expect([status, res.status, res.headers.get('cache-control')]).toEqual([status, status, 'no-store']);
+    }
+    vi.restoreAllMocks();
   });
 });
 

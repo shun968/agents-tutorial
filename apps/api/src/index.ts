@@ -1,12 +1,14 @@
 // Lambda の入口。クライアントと接続は、呼び出しをまたいで使い回す
 import { BedrockAgentCoreClient } from '@aws-sdk/client-bedrock-agentcore';
 import { S3Client } from '@aws-sdk/client-s3';
+import { SSMClient } from '@aws-sdk/client-ssm';
 import { handle } from 'hono/aws-lambda';
 import { createApp } from './app';
 import { createAws } from './aws';
 import { loadConfig } from './config';
 import { connectDsql, createDb } from './db';
 import { deleteThread } from './thread-deletion';
+import { createTokenVerifier, ssmClientIdLoader } from './token';
 
 const config = loadConfig(process.env);
 if (!config.cost) {
@@ -21,8 +23,13 @@ const app = createApp({
   db,
   aws: createAws(config, s3),
   config,
+  verifyToken: createTokenVerifier({
+    userPoolId: config.userPoolId,
+    loadClientId: ssmClientIdLoader(new SSMClient({}), config.userPoolClientIdParam),
+  }),
   deleteThread: (threadId) =>
     deleteThread({ db, s3, agentcore, bucket: config.filesBucket, memoryId: config.memoryId }, threadId),
 });
 
+// 関数 URL のイベント(ペイロード形式 2.0)を受ける
 export const handler = handle(app);

@@ -12,7 +12,7 @@ export type Tokens = {
 // 期限のこれだけ前から、更新の対象にする
 export const REFRESH_MARGIN_MS = 60_000;
 
-// JWT の中身を読む。署名は検証しない(検証は API Gateway が行う)
+// JWT の中身を読む。署名は検証しない(検証は API の Lambda が行う)
 export function decodeJwtPayload(jwt: string): Record<string, unknown> | null {
   const part = jwt.split('.')[1];
   if (!part) return null;
