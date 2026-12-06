@@ -72,6 +72,9 @@ variable "limits" {
     file_max_bytes        = number
     pdf_max_pages         = number
     code_runs_per_run     = number
+    tool_calls_per_run    = number
+    model_turns_per_run   = number
+    total_tokens_per_run  = number
     thread_retention_days = number
   })
   default = {
@@ -83,6 +86,9 @@ variable "limits" {
     file_max_bytes        = 10485760
     pdf_max_pages         = 20
     code_runs_per_run     = 5
+    tool_calls_per_run    = 15
+    model_turns_per_run   = 20
+    total_tokens_per_run  = 600000
     thread_retention_days = 30
   }
 }

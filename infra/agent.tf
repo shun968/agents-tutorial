@@ -17,6 +17,12 @@ data "aws_iam_policy_document" "agentcore_assume" {
       variable = "aws:SourceAccount"
       values   = [local.account_id]
     }
+
+    condition {
+      test     = "ArnLike"
+      variable = "aws:SourceArn"
+      values   = ["arn:aws:bedrock-agentcore:${var.region}:${local.account_id}:*"]
+    }
   }
 }
 
@@ -74,8 +80,8 @@ resource "aws_bedrockagentcore_gateway" "main" {
   depends_on = [aws_iam_role_policy.gateway]
 }
 
-# ツールの引数にスレッドの ID を持たせない。どのスレッドのファイルかは、LLM に決めさせず、
-# エージェントのコードが、ワーカーから受け取った ID を付けて呼ぶ
+# スレッドの ID は、LLM に決めさせない。モデルに見せるのは、エージェントの中の包みのツール
+# (file_id だけを受け取る)で、包みが、ワーカーから受け取ったスレッドの ID を付けて Gateway を呼ぶ
 resource "aws_bedrockagentcore_gateway_target" "tools" {
   name               = "file-tools"
   gateway_identifier = aws_bedrockagentcore_gateway.main.gateway_id
@@ -99,6 +105,13 @@ resource "aws_bedrockagentcore_gateway_target" "tools" {
               type = "object"
 
               property {
+                name        = "thread_id"
+                type        = "string"
+                description = "スレッドの ID。エージェントのコードが付ける"
+                required    = true
+              }
+
+              property {
                 name        = "file_id"
                 type        = "string"
                 description = "添付ファイルの ID"
@@ -113,6 +126,13 @@ resource "aws_bedrockagentcore_gateway_target" "tools" {
 
             input_schema {
               type = "object"
+
+              property {
+                name        = "thread_id"
+                type        = "string"
+                description = "スレッドの ID。エージェントのコードが付ける"
+                required    = true
+              }
 
               property {
                 name        = "file_id"
@@ -154,8 +174,9 @@ resource "aws_lambda_function" "tools" {
 
   environment {
     variables = {
-      FILES_BUCKET        = aws_s3_bucket.files.bucket
-      LIMIT_PDF_MAX_PAGES = tostring(var.limits.pdf_max_pages)
+      FILES_BUCKET         = aws_s3_bucket.files.bucket
+      LIMIT_PDF_MAX_PAGES  = tostring(var.limits.pdf_max_pages)
+      LIMIT_FILE_MAX_BYTES = tostring(var.limits.file_max_bytes)
     }
   }
 
@@ -166,7 +187,7 @@ data "aws_iam_policy_document" "tools" {
   statement {
     sid       = "FilesRead"
     actions   = ["s3:GetObject"]
-    resources = ["${aws_s3_bucket.files.arn}/*"]
+    resources = ["${aws_s3_bucket.files.arn}/threads/*"]
   }
 
   statement {
@@ -241,7 +262,31 @@ data "aws_iam_policy_document" "runtime" {
   statement {
     sid       = "FilesRead"
     actions   = ["s3:GetObject"]
-    resources = ["${aws_s3_bucket.files.arn}/*"]
+    resources = ["${aws_s3_bucket.files.arn}/threads/*"]
+  }
+
+  # 可観測性(公式ページの実行ロールの例に合わせる)
+  statement {
+    sid = "Traces"
+    actions = [
+      "xray:PutTraceSegments",
+      "xray:PutTelemetryRecords",
+      "xray:GetSamplingRules",
+      "xray:GetSamplingTargets",
+    ]
+    resources = ["*"]
+  }
+
+  statement {
+    sid       = "Metrics"
+    actions   = ["cloudwatch:PutMetricData"]
+    resources = ["*"]
+
+    condition {
+      test     = "StringEquals"
+      variable = "cloudwatch:namespace"
+      values   = ["bedrock-agentcore"]
+    }
   }
 
   statement {
@@ -306,6 +351,12 @@ resource "aws_bedrockagentcore_agent_runtime" "main" {
     CODE_INTERPRETER_ID = aws_bedrockagentcore_code_interpreter.main.code_interpreter_id
     FILES_BUCKET        = aws_s3_bucket.files.bucket
     LIMIT_CODE_RUNS     = tostring(var.limits.code_runs_per_run)
+    LIMIT_TOOL_CALLS    = tostring(var.limits.tool_calls_per_run)
+    LIMIT_MODEL_TURNS   = tostring(var.limits.model_turns_per_run)
+    LIMIT_TOTAL_TOKENS  = tostring(var.limits.total_tokens_per_run)
+
+    # ワーカーが打ち切るより少し前に、エージェントが自分で終わる
+    RUN_DEADLINE_SECONDS = tostring(var.run_timeout_seconds - 30)
   }
 
   depends_on = [aws_iam_role_policy.runtime]

@@ -119,7 +119,6 @@ data "aws_iam_policy_document" "api" {
     sid = "Users"
     actions = [
       "cognito-idp:ListUsersInGroup",
-      "cognito-idp:AdminListGroupsForUser",
     ]
     resources = [aws_cognito_user_pool.main.arn]
   }

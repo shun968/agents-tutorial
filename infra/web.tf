@@ -21,6 +21,50 @@ resource "aws_cloudfront_origin_access_control" "web" {
   signing_protocol                  = "sigv4"
 }
 
+# 画面の応答に付けるヘッダー。トークンをブラウザーに置くので、読み込める先と送れる先を絞る。
+# API の宛先は、リソースの値で書くと CloudFront との間で参照が循環するため、リージョンまでの形で書く。
+# Cognito と添付ファイルのバケットは、名前を local から組み立てて、その1つだけを許す
+resource "aws_cloudfront_response_headers_policy" "web" {
+  name = "${var.name}-web"
+
+  security_headers_config {
+    content_security_policy {
+      override = true
+      content_security_policy = join("; ", [
+        "default-src 'self'",
+        "script-src 'self'",
+        "style-src 'self' 'unsafe-inline'",
+        "img-src 'self' data: blob:",
+        "connect-src 'self' https://*.execute-api.${var.region}.amazonaws.com https://${local.cognito_domain_prefix}.auth.${var.region}.amazoncognito.com https://${local.files_bucket_name}.s3.${var.region}.amazonaws.com",
+        "form-action 'self'",
+        "frame-ancestors 'none'",
+        "base-uri 'self'",
+        "object-src 'none'",
+      ])
+    }
+
+    content_type_options {
+      override = true
+    }
+
+    frame_options {
+      frame_option = "DENY"
+      override     = true
+    }
+
+    referrer_policy {
+      referrer_policy = "no-referrer"
+      override        = true
+    }
+
+    strict_transport_security {
+      access_control_max_age_sec = 31536000
+      include_subdomains         = true
+      override                   = true
+    }
+  }
+}
+
 data "aws_cloudfront_cache_policy" "optimized" {
   name = "Managed-CachingOptimized"
 }
@@ -45,6 +89,8 @@ resource "aws_cloudfront_distribution" "web" {
     cached_methods         = ["GET", "HEAD"]
     compress               = true
     cache_policy_id        = data.aws_cloudfront_cache_policy.optimized.id
+
+    response_headers_policy_id = aws_cloudfront_response_headers_policy.web.id
   }
 
   # 画面の中の経路(/threads/xxx など)を、index.html に戻す。
