@@ -8,5 +8,14 @@
 .credentials*
 secrets/
 
+# Terraform。state には秘密の値が平文で入る。.terraform.lock.hcl は管理する
+*.tfstate
+*.tfstate.*
+*.tfvars
+!*.tfvars.example
+.terraform/
+crash.log
+infra/.build/
+
 # Python のキャッシュ
 __pycache__/

@@ -1,0 +1,142 @@
+variable "name" {
+  description = "リソース名の接頭辞。小文字の英数字とハイフン"
+  type        = string
+  default     = "file-checker"
+
+  validation {
+    condition     = can(regex("^[a-z][a-z0-9-]{1,30}$", var.name))
+    error_message = "小文字の英字で始め、小文字の英数字とハイフンだけを使う。"
+  }
+}
+
+variable "region" {
+  description = "構築先のリージョン"
+  type        = string
+  default     = "ap-northeast-1"
+}
+
+# ---- 認証 ----
+
+variable "google_client_id" {
+  description = "Google の OAuth クライアント ID"
+  type        = string
+}
+
+variable "google_client_secret" {
+  description = "Google の OAuth クライアントシークレット"
+  type        = string
+  sensitive   = true
+}
+
+variable "user_groups" {
+  description = "Cognito のグループ名。どれかに入っている利用者だけを、API が受け付ける"
+  type        = set(string)
+  default     = ["members"]
+}
+
+variable "local_dev_origin" {
+  description = "手元での画面の開発に使うオリジン。使わない場合は null"
+  type        = string
+  default     = "http://localhost:5173"
+}
+
+# ---- 費用 ----
+
+variable "budget_email" {
+  description = "費用の通知を受け取るメールアドレス"
+  type        = string
+}
+
+variable "budget_thresholds_usd" {
+  description = "通知する月額(ドル)。最大の値が予算の額になる"
+  type        = list(number)
+  default     = [3, 7]
+}
+
+# ---- モデルと利用量の上限 ----
+
+variable "model_id" {
+  description = "Bedrock の推論プロファイルの ID"
+  type        = string
+  default     = "jp.anthropic.claude-haiku-5-5"
+}
+
+variable "limits" {
+  description = "利用量の上限。Lambda の環境変数として渡す"
+  type = object({
+    daily_runs_per_user   = number
+    monthly_runs_total    = number
+    runs_per_thread       = number
+    threads_per_user      = number
+    files_per_thread      = number
+    file_max_bytes        = number
+    pdf_max_pages         = number
+    code_runs_per_run     = number
+    thread_retention_days = number
+  })
+  default = {
+    daily_runs_per_user   = 10
+    monthly_runs_total    = 300
+    runs_per_thread       = 10
+    threads_per_user      = 20
+    files_per_thread      = 5
+    file_max_bytes        = 10485760
+    pdf_max_pages         = 20
+    code_runs_per_run     = 5
+    thread_retention_days = 30
+  }
+}
+
+variable "run_timeout_seconds" {
+  description = "1回の実行の上限時間"
+  type        = number
+  default     = 300
+}
+
+variable "api_throttle" {
+  description = "API 全体の流量の上限(1秒あたりの回数と、瞬間的な上限)"
+  type = object({
+    rate  = number
+    burst = number
+  })
+  default = {
+    rate  = 5
+    burst = 10
+  }
+}
+
+# ---- 成果物 ----
+# null のままだと、infra/placeholder/ の仮のコードを使う。
+# アプリをビルドしたら、ZIP のパスを渡す。
+
+variable "api_zip" {
+  description = "apps/api の Lambda の ZIP。ハンドラーは index.handler"
+  type        = string
+  default     = null
+}
+
+variable "worker_zip" {
+  description = "apps/worker の Lambda の ZIP。ハンドラーは index.handler"
+  type        = string
+  default     = null
+}
+
+variable "tools_zip" {
+  description = "apps/tools の Lambda の ZIP。ハンドラーは handler.handler"
+  type        = string
+  default     = null
+}
+
+variable "agent_zip" {
+  description = "apps/agent の ZIP(依存パッケージを含む)。入口は main.py"
+  type        = string
+  default     = null
+}
+
+# ---- 保護 ----
+
+variable "deletion_protection" {
+  description = "DSQL のクラスターの削除保護"
+  type        = bool
+  default     = true
+}
