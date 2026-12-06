@@ -27,6 +27,8 @@ describe('エラーの文', () => {
     expect(messageFor(429, 'limit_thread_runs')).toContain('新しいスレッド');
     expect(messageFor(429, 'limit_threads')).toContain('スレッドの数');
     expect(messageFor(429, 'limit_files')).toContain('ファイルの数');
+    expect(messageFor(429, 'limit_user_monthly_cost', 'server text')).toBe('今月、あなたが使える費用の上限に達しました。来月になると再開します。');
+    expect(messageFor(429, 'limit_monthly_cost', 'server text')).toBe('今月の費用の上限に達したため、新しい指示を受け付けていません。来月になると再開します。');
   });
 
   it('404 は、あるかどうかを明かさない文にする', () => {

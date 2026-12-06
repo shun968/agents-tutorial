@@ -23,6 +23,8 @@ pnpm build       # dist/ に成果物を出す
 ```sh
 pnpm dev:mock                      # http://localhost:5173
 VITE_MOCK=not_invited pnpm dev     # 「招待されていない」画面を試す
+VITE_MOCK=cost_stopped pnpm dev    # 今月の費用の上限で、新しい指示が止まっている状態を試す
+VITE_MOCK=user_cost_stopped pnpm dev   # 自分が使える費用の上限で、止まっている状態を試す
 ```
 
 メモリ上の偽物の API(`src/api/mock.ts`)で動く。ログインのボタンを押すと、その場でログイン済みになる。
@@ -72,6 +74,7 @@ aws cloudfront create-invalidation \
 - トークンは sessionStorage に置く。API を呼ぶ前に、期限の 60 秒前を過ぎていれば更新する。API が 401 を返したら、更新して一度だけやり直す
 - API には ID トークンを `Authorization: Bearer` で付ける(`src/api/http.ts`)。エラーのコードは、日本語の文に直す(`src/api/errors.ts`)
 - 実行待ちか実行中の指示がある間、3 秒ごとにスレッドを読み直す
+- `/me` の `usage.monthlyCostStopped`(全体)か `usage.userCostStopped`(自分だけ)が true の間、一覧とスレッドの上に案内を出し、指示の送信だけを止める(見る、ファイル、共有、削除はそのまま)。両方が true なら、全体の案内だけを出す。金額は表示しない
 - 結果と指示は、文字としてだけ表示する(HTML にしない)
 - ファイルの種類・大きさ・数、指示の回数の上限は、画面でも先に確かめる(`src/limits.ts`)。正はサーバーの設定で、値を変えるときはここも直す
 
