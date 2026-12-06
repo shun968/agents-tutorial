@@ -4,7 +4,10 @@ import { loadLimits, type Limits } from './limits';
 
 export interface Config {
   allowedGroups: string[];
+  // ID トークンの検証に使う。どちらかがなければ、すべての呼び出しを 401 にする(起動は止めない)
   userPoolId: string;
+  // アプリクライアントの ID を入れた、Parameter Store のパラメーターの名前
+  userPoolClientIdParam: string;
   dsqlEndpoint: string;
   dsqlRole: string;
   filesBucket: string;
@@ -27,7 +30,8 @@ export function loadConfig(env: Record<string, string | undefined>): Config {
       .split(',')
       .map((g) => g.trim())
       .filter((g) => g !== ''),
-    userPoolId: need('USER_POOL_ID'),
+    userPoolId: env.USER_POOL_ID ?? '',
+    userPoolClientIdParam: env.USER_POOL_CLIENT_ID_PARAM ?? '',
     dsqlEndpoint: need('DSQL_ENDPOINT'),
     dsqlRole: need('DSQL_DB_ROLE'),
     filesBucket: need('FILES_BUCKET'),
