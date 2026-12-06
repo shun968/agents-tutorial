@@ -135,18 +135,20 @@ variable "run_timeout_seconds" {
 variable "waf_rate_limit" {
   description = "同じ IP アドレスから、5分間に受け付ける要求の数。超えた分は、WAF が断る"
   type = object({
-    api       = number # /api/ 以下。画面は、実行中のスレッドを開いている間、5分間に 100 回ほど呼ぶ
-    all       = number # 画面のファイルを含む全体
-    api_total = number # /api/ 以下の、すべての IP アドレスの合計
+    api          = number # /api/ 以下。画面は、実行中のスレッドを開いている間、5分間に 100 回ほど呼ぶ
+    all          = number # 画面のファイルを含む全体
+    api_total    = number # /api/ 以下の、すべての IP アドレスの合計(トークンのヘッダーが付いた要求)
+    assets_total = number # /assets/ 以下の、すべての IP アドレスの合計
   })
   default = {
-    api       = 900
-    all       = 2000
-    api_total = 3000
+    api          = 900
+    all          = 2000
+    api_total    = 3000
+    assets_total = 3000
   }
 
   validation {
-    condition     = var.waf_rate_limit.api >= 10 && var.waf_rate_limit.all >= 10 && var.waf_rate_limit.api_total >= 10
+    condition     = var.waf_rate_limit.api >= 10 && var.waf_rate_limit.all >= 10 && var.waf_rate_limit.api_total >= 10 && var.waf_rate_limit.assets_total >= 10
     error_message = "WAF の下限は 10。"
   }
 }
