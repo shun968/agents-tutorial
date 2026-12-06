@@ -67,8 +67,9 @@ export async function processRun(deps: RunDeps, message: { runId?: unknown; thre
     [threadId],
   );
 
-  // アップロードの完了のあとに、中身が置き換えられていないかを確かめる
-  // (署名付きの POST は、5 分の間もう一度使える)
+  // アップロードの完了のときに控えた大きさと ETag が、いまのファイルと合っているかを確かめる。
+  // ファイルは、完了のときに API が threads/ へコピーしたもので、署名付き URL では書き換えられない。
+  // ここは、食い違いに気づくための確認
   for (const f of files.rows) {
     const head = await deps.headFile(f.s3_key);
     if (!head || !f.etag || head.etag !== f.etag || head.size !== Number(f.size_bytes)) {
@@ -76,7 +77,7 @@ export async function processRun(deps: RunDeps, message: { runId?: unknown; thre
         `UPDATE app.runs SET status = 'failed', error = $2, finished_at = $3 WHERE id = $1 AND status = 'queued'`,
         [
           runId,
-          `添付ファイル「${f.name}」が、アップロードのあとに変更されたか、なくなっています。新しいスレッドで、ファイルを添付し直してください。`,
+          `添付ファイル「${f.name}」が、アップロードのときの内容と合わないか、なくなっています。新しいスレッドで、ファイルを添付し直してください。`,
           now(),
         ],
       );

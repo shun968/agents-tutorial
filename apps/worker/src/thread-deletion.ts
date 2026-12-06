@@ -8,7 +8,12 @@ import type { Db, Queryable } from './db';
 // 記憶は、スレッドごとのセッションに持つ。actorId は固定
 export const MEMORY_ACTOR_ID = 'thread';
 
+// エージェントとツールが読む場所。署名付き URL では書けない
 export const threadPrefix = (threadId: string) => `threads/${threadId}/`;
+
+// 画面からのアップロードを受ける場所。完了のときに、API が上の場所へコピーする
+export const uploadPrefix = (threadId: string) => `uploads/${threadId}/`;
+export const uploadKey = (threadId: string, fileId: string) => uploadPrefix(threadId) + fileId;
 
 // テストで差し替えられるように、send だけを持つ形で受け取る
 export interface Sender {
@@ -107,25 +112,24 @@ export interface ThreadDeletionDeps {
   memoryId: string;
 }
 
-// スレッドの行を最後に消す。途中で失敗しても、スレッドが残るので、もう一度消せる。
-// idleBefore は、日次の掃除が渡す。選んだあとに新しい指示が来たスレッドは、消さずに false を返す
+// 先に行を消し、そのあとで S3 のファイルと記憶を消す。
+// 行を先に消すので、「スレッドは残っているのに、ファイルがない」という状態にならない。
+// idleBefore は、日次の掃除が渡す。選んだあとに新しい指示が来たスレッドは、何も消さずに false を返す。
+// 行を消したあとの失敗は、記録して先に進む。残った S3 のファイルは日次の掃除が消し、
+// 記憶は Memory の期限(30 日)で消える
 export async function deleteThread(
   deps: ThreadDeletionDeps,
   threadId: string,
   idleBefore?: Date,
 ): Promise<boolean> {
-  if (idleBefore) {
-    const idle = await deps.db.query(
-      'SELECT 1 FROM app.threads WHERE id = $1 AND coalesce(last_run_at, created_at) < $2',
-      [threadId, idleBefore],
-    );
-    if (idle.rows.length === 0) return false;
-  }
-  const prefix = threadPrefix(threadId);
-  await deleteS3Prefix(deps.s3, deps.bucket, prefix);
-  await deleteMemorySession(deps.agentcore, deps.memoryId, threadId);
   if (!(await deleteThreadRows(deps.db, threadId, idleBefore))) return false;
-  // 行を消すまでの間に、発行済みの署名付き URL で置かれたファイルを消す
-  await deleteS3Prefix(deps.s3, deps.bucket, prefix);
+  const steps = [
+    () => deleteS3Prefix(deps.s3, deps.bucket, threadPrefix(threadId)),
+    () => deleteS3Prefix(deps.s3, deps.bucket, uploadPrefix(threadId)),
+    () => deleteMemorySession(deps.agentcore, deps.memoryId, threadId),
+  ];
+  for (const step of steps) {
+    await step().catch((err) => console.error('スレッドのデータを消せなかった', threadId, err));
+  }
   return true;
 }

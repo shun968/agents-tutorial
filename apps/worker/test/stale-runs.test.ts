@@ -9,9 +9,11 @@ describe('staleRunError', () => {
     expect(staleRunError({ status: 'running', created_at: ago(60), started_at: ago(9) }, NOW)).toBeNull();
     expect(staleRunError({ status: 'running', created_at: ago(60), started_at: ago(11) }, NOW)).toBe(STALE_RUNNING_ERROR);
   });
-  it('queued は、作成から 90 分を過ぎたら', () => {
-    expect(staleRunError({ status: 'queued', created_at: ago(89), started_at: null }, NOW)).toBeNull();
-    expect(staleRunError({ status: 'queued', created_at: ago(91), started_at: null }, NOW)).toBe(STALE_QUEUED_ERROR);
+  it('queued は、作成から 6 時間を過ぎたら', () => {
+    // ワーカーが 2 回続けて止まったときの待ち(33 分 x 2)では、閉じない
+    expect(staleRunError({ status: 'queued', created_at: ago(91), started_at: null }, NOW)).toBeNull();
+    expect(staleRunError({ status: 'queued', created_at: ago(359), started_at: null }, NOW)).toBeNull();
+    expect(staleRunError({ status: 'queued', created_at: ago(361), started_at: null }, NOW)).toBe(STALE_QUEUED_ERROR);
   });
   it('終わった実行は対象外', () => {
     expect(staleRunError({ status: 'succeeded', created_at: ago(999), started_at: ago(999) }, NOW)).toBeNull();
@@ -34,7 +36,7 @@ describe('failStaleRuns', () => {
     expect(log[0]!.sql).toContain('AND thread_id = $4');
     expect(log[0]!.params).toEqual([STALE_RUNNING_ERROR, NOW, ago(10), 't1']);
     expect(log[1]!.sql).toContain("status = 'queued' AND created_at < $3");
-    expect(log[1]!.params).toEqual([STALE_QUEUED_ERROR, NOW, ago(90), 't1']);
+    expect(log[1]!.params).toEqual([STALE_QUEUED_ERROR, NOW, ago(360), 't1']);
   });
   it('スレッドを指定しなければ、すべてのスレッドが対象', async () => {
     const log: { sql: string; params: unknown[] }[] = [];

@@ -6,7 +6,7 @@ import { deleteS3Prefix, type Sender } from './thread-deletion';
 
 export interface CleanupDeps {
   db: Db;
-  // idleBefore より前から動きのないスレッドだけを消す。消したら true(thread-deletion.ts)
+  // idleBefore より前から動きのないスレッドだけを消す(行、S3、記憶の順)。消したら true(thread-deletion.ts)
   deleteThread(threadId: string, idleBefore: Date): Promise<boolean>;
   s3: Sender;
   bucket: string;
@@ -36,8 +36,8 @@ export function monthLockCutoff(now: Date): string {
   return `month:${old.toISOString().slice(0, 7)}`;
 }
 
-// スレッドの行がない threads/{id}/ を消す。
-// スレッドを消したあとに、発行済みの署名付き URL でファイルが置かれた場合に残る
+// スレッドの行がない threads/{id}/ を消す。スレッドの行を消したあとで、S3 の削除に失敗した場合に残る。
+// uploads/ の下は、バケットのライフサイクル(1 日)で消える
 export async function sweepOrphanPrefixes(
   deps: Pick<CleanupDeps, 'db' | 's3' | 'bucket'>,
   hasTime: () => boolean = () => true,
@@ -103,7 +103,7 @@ export async function cleanup(deps: CleanupDeps): Promise<CleanupResult> {
       if (!hasTime()) break;
       after = row.id;
       try {
-        // スレッドごとに、S3、記憶、行を消す。選んだあとに新しい指示が来ていたら、消されない
+        // スレッドごとに、行、S3、記憶を消す。選んだあとに新しい指示が来ていたら、何も消されない
         if (await deps.deleteThread(row.id, cutoff)) result.threads++;
       } catch (err) {
         // 1つの失敗で全体を止めない。翌日にもう一度試す

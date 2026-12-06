@@ -5,8 +5,10 @@ import type { Queryable } from './db';
 
 // 実行の上限時間(5 分)に余裕を足した時間。これを過ぎても running なら、ワーカーが途中で止まっている
 export const RUNNING_STALE_MS = 10 * 60_000;
-// これを過ぎても queued なら、キューから渡されなかった(同じスレッドの順番待ちは、長くても 1 時間に収まる)
-export const QUEUED_STALE_MS = 90 * 60_000;
+// これを過ぎても queued なら、キューから渡されなかった。
+// 正しく待っている実行を閉じないように、長めにする(ワーカーが続けて止まると、同じスレッドの
+// 次の指示は、SQS の可視性タイムアウト 33 分の 2 回分は渡されない)
+export const QUEUED_STALE_MS = 6 * 60 * 60_000;
 
 export const STALE_RUNNING_ERROR =
   '実行が途中で止まったため、失敗として扱いました。もう一度指示を送ってください。';

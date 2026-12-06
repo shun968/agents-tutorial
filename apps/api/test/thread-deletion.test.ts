@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { Db } from '../src/db';
 import { deleteThread } from '../src/thread-deletion';
 
@@ -32,15 +32,10 @@ function setup(rowsFor: (sql: string) => any[] = () => [{}]) {
 }
 
 describe('deleteThread', () => {
-  it('S3、記憶、行の順に消し、最後にもう一度 S3 を消す。usage_runs は消さない', async () => {
+  it('先に行を消し、そのあとで S3(threads/ と uploads/)と記憶を消す。usage_runs は消さない', async () => {
     const { log, deps } = setup((sql) => (sql.includes('thread_members') ? [] : [{}]));
     expect(await deleteThread(deps, THREAD)).toBe(true);
     expect(log).toEqual([
-      `ListObjectsV2Command threads/${THREAD}/`,
-      `DeleteObjectsCommand threads/${THREAD}/f1`,
-      `ListEventsCommand thread ${THREAD}`,
-      `DeleteEventCommand thread ${THREAD} e1`,
-      `DeleteEventCommand thread ${THREAD} e2`,
       'DELETE FROM app.threads',
       'DELETE FROM app.files',
       'DELETE FROM app.runs',
@@ -48,20 +43,47 @@ describe('deleteThread', () => {
       'DELETE FROM app.thread_members',
       `ListObjectsV2Command threads/${THREAD}/`,
       `DeleteObjectsCommand threads/${THREAD}/f1`,
+      `ListObjectsV2Command uploads/${THREAD}/`,
+      `DeleteObjectsCommand threads/${THREAD}/f1`,
+      `ListEventsCommand thread ${THREAD}`,
+      `DeleteEventCommand thread ${THREAD} e1`,
+      `DeleteEventCommand thread ${THREAD} e2`,
     ]);
   });
 
-  it('idleBefore を渡すと、先に確かめる。動きのあったスレッドには、何もしない', async () => {
-    const { log, deps } = setup((sql) => (sql.startsWith('SELECT 1 FROM app.threads') ? [] : [{}]));
-    expect(await deleteThread(deps, THREAD, CUTOFF)).toBe(false);
-    expect(log).toEqual(['SELECT 1 FROM app.threads [idle]']);
-  });
-
-  it('確かめたあとに新しい指示が来たら、行を消さない(最後の DELETE でも条件を見る)', async () => {
+  it('idleBefore を渡すと、動きのあったスレッドには何もしない(S3 にも記憶にも触らない)', async () => {
     const { log, deps } = setup((sql) => (sql.startsWith('DELETE FROM app.threads') ? [] : [{}]));
     expect(await deleteThread(deps, THREAD, CUTOFF)).toBe(false);
-    expect(log.at(-1)).toBe('DELETE FROM app.threads [idle]');
-    expect(log.some((l) => l.startsWith('DELETE FROM app.files') || l.startsWith('DELETE FROM app.runs'))).toBe(false);
+    expect(log).toEqual(['DELETE FROM app.threads [idle]']);
+  });
+
+  it('idleBefore に合うスレッドは消す', async () => {
+    const { log, deps } = setup();
+    expect(await deleteThread(deps, THREAD, CUTOFF)).toBe(true);
+    expect(log[0]).toBe('DELETE FROM app.threads [idle]');
+    expect(log).toContain(`ListObjectsV2Command uploads/${THREAD}/`);
+  });
+
+  it('行を消したあとの失敗は、記録して先に進む(残りは日次の掃除と、Memory の期限が片付ける)', async () => {
+    const { log, deps } = setup();
+    const s3 = {
+      send: async () => {
+        throw new Error('s3 down');
+      },
+    };
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    expect(await deleteThread({ ...deps, s3 }, THREAD)).toBe(true);
+    expect(errors).toHaveBeenCalledTimes(2);
+    expect(log.at(-1)).toBe(`DeleteEventCommand thread ${THREAD} e2`);
+    errors.mockRestore();
+  });
+
+  it('行を消せなければ投げ、S3 にも記憶にも触らない', async () => {
+    const { log, deps } = setup(() => {
+      throw new Error('db down');
+    });
+    await expect(deleteThread(deps, THREAD)).rejects.toThrow('db down');
+    expect(log.some((l) => l.includes('Command'))).toBe(false);
   });
 
   it('記憶のセッションがなくても失敗しない', async () => {
@@ -71,6 +93,9 @@ describe('deleteThread', () => {
         throw Object.assign(new Error('not found'), { name: 'ResourceNotFoundException' });
       },
     };
-    await expect(deleteThread({ ...deps, s3: { send: async () => ({}) }, agentcore }, THREAD)).resolves.toBe(true);
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    await expect(deleteThread({ ...deps, agentcore }, THREAD)).resolves.toBe(true);
+    expect(errors).not.toHaveBeenCalled();
+    errors.mockRestore();
   });
 });
