@@ -533,3 +533,33 @@ def test_real_strands_metrics_field_names(request_obj):
     usage.add_from(agent)
     # にせのモデルは、2 回の呼び出しで、入力 1・出力 1 ずつを報告する
     assert usage.as_dict() == {"input_tokens": 2, "output_tokens": 2}
+
+
+def test_usage_is_omitted_when_no_counts_were_obtained(monkeypatch):
+    # 最初のモデルの呼び出しが断られ、数が 1 つも取れていない。0/0 ではなく、キーごと省く
+    response, _, _ = handle_with(monkeypatch, [(used(0, 0), RuntimeError("rejected"))])
+    assert set(response) == {"error"}
+
+
+def test_usage_is_omitted_when_both_attempts_report_nothing(monkeypatch):
+    response, _, attempts = handle_with(monkeypatch, [({}, validation_error()), ({}, validation_error())])
+    assert set(response) == {"error"} and len(attempts) == 2
+
+
+def test_usage_is_omitted_on_success_without_counts(monkeypatch):
+    response, _, _ = handle_with(monkeypatch, [({}, "end_turn")])
+    assert response == {"result": "報告"}
+
+
+@pytest.mark.parametrize(
+    "counts, expected",
+    [((5, 0), {"input_tokens": 5, "output_tokens": 0}), ((0, 7), {"input_tokens": 0, "output_tokens": 7})],
+)
+def test_usage_is_kept_when_one_count_is_positive(monkeypatch, counts, expected):
+    response, _, _ = handle_with(monkeypatch, [(used(*counts), RuntimeError("later failure"))])
+    assert response["usage"] == expected
+
+
+def test_usage_kept_when_only_the_retry_has_counts(monkeypatch):
+    response, _, _ = handle_with(monkeypatch, [(used(0, 0), validation_error()), (used(700, 200), "end_turn")])
+    assert response == {"result": "報告", "usage": {"input_tokens": 700, "output_tokens": 200}}

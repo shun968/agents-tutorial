@@ -41,7 +41,7 @@ class RunUsage:
     def __init__(self):
         self.input_tokens = 0
         self.output_tokens = 0
-        # モデルを呼ぶところまで進んだか。進んでいなければ、応答に usage を付けない
+        # モデルを呼ぶところまで進んだか
         self.known = False
 
     @property
@@ -62,7 +62,9 @@ class RunUsage:
             logger.exception("failed to read token usage")
 
     def as_dict(self) -> dict | None:
-        if not self.known:
+        # 数が 1 つも取れていないとき(最初の呼び出しが断られた、途中で失敗した)は、付けない。
+        # 0 と報告すると、費用の見積もりで「ほぼ無料の実行」として扱われてしまう
+        if not self.known or (self.input_tokens <= 0 and self.output_tokens <= 0):
             return None
         return {"input_tokens": self.input_tokens, "output_tokens": self.output_tokens}
 
@@ -193,7 +195,7 @@ def _with_usage(response: dict, usage: RunUsage) -> dict:
 def handle(payload: object) -> dict:
     """取り決めどおり、{"result": ...} か {"error": ...} を返す。例外は外に出さない。
 
-    モデルを呼ぶところまで進んだ場合は、成功でも失敗でも usage を付ける。
+    トークンの数が 1 つでも取れていれば、成功でも失敗でも usage を付ける。
     """
     try:
         request = parse_payload(payload)

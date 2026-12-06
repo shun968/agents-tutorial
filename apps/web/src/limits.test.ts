@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { detectContentType, isCostStopped, MAX_FILE_BYTES, validateFile } from './limits';
+import { costStop, detectContentType, isCostStopCode, MAX_FILE_BYTES, validateFile } from './limits';
 
 describe('ファイルの確認', () => {
   it('PDF と PNG だけを受け付ける', () => {
@@ -22,8 +22,19 @@ describe('費用の上限', () => {
   const usage = { runsToday: 0, dailyLimit: 10, threads: 0, threadLimit: 20 };
 
   it('項目がない応答(古い API)は、止まっていない扱いにする', () => {
-    expect(isCostStopped({ usage })).toBe(false);
-    expect(isCostStopped({ usage: { ...usage, monthlyCostStopped: false } })).toBe(false);
-    expect(isCostStopped({ usage: { ...usage, monthlyCostStopped: true } })).toBe(true);
+    expect(costStop({ usage })).toBeNull();
+    expect(costStop({ usage: { ...usage, monthlyCostStopped: false, userCostStopped: false } })).toBeNull();
+    expect(costStop({ usage: { ...usage, monthlyCostStopped: true } })).toBe('global');
+    expect(costStop({ usage: { ...usage, userCostStopped: true } })).toBe('user');
+  });
+
+  it('両方で止まっているときは、全体のほうだけを伝える', () => {
+    expect(costStop({ usage: { ...usage, monthlyCostStopped: true, userCostStopped: true } })).toBe('global');
+  });
+
+  it('費用の上限のコードを見分ける', () => {
+    expect(isCostStopCode('limit_monthly_cost')).toBe(true);
+    expect(isCostStopCode('limit_user_monthly_cost')).toBe(true);
+    expect(isCostStopCode('limit_monthly_runs')).toBe(false);
   });
 });

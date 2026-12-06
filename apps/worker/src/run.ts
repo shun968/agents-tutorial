@@ -38,15 +38,32 @@ export async function processRun(deps: RunDeps, message: { runId?: unknown; thre
   const { runId, threadId } = message;
   if (!isUuid(runId) || !isUuid(threadId)) return 'dropped';
 
+  // エージェントを一度も呼ばずに終わる実行は、利用量を 0 として記録する。
+  // 記録のない行は、月の費用の見積もりで、見込みの額(最悪の場合の額)で数えられ続けるため。
+  // すでに記録のある行は、書き換えない。書けなくても、先に進む
+  const recordNoUsage = () =>
+    db
+      .query(
+        `UPDATE app.usage_runs SET input_tokens = 0, output_tokens = 0
+          WHERE run_id = $1 AND input_tokens IS NULL AND output_tokens IS NULL`,
+        [runId],
+      )
+      .then(() => {})
+      .catch((err) => console.error('利用量を記録できなかった', runId, err));
+
   // スレッドか実行が消されていたら、何もしない
   const found = await db.query(
-    `SELECT r.id, r.instruction, r.status
+    `SELECT r.id, r.instruction, r.status, r.started_at
        FROM app.runs r JOIN app.threads t ON t.id = r.thread_id
       WHERE r.id = $1 AND r.thread_id = $2`,
     [runId, threadId],
   );
   const run = found.rows[0];
-  if (!run) return 'dropped';
+  if (!run) {
+    // 待っている間に、スレッドごと消された
+    await recordNoUsage();
+    return 'dropped';
+  }
 
   // running のまま届いたのは、前のワーカーが途中で止まって、SQS が渡し直したもの。
   // エージェントをもう一度は呼ばず、失敗として閉じる
@@ -56,9 +73,16 @@ export async function processRun(deps: RunDeps, message: { runId?: unknown; thre
       [runId, '実行が途中で止まりました。', now()],
     );
     await deps.stopSession(runId).catch((err) => console.error('セッションを止められなかった', err));
+    // 前のワーカーは、running にした直後にエージェントを呼んでいる。使われたトークン数は分からないので、
+    // 0 にはしない(見込みの額のままにする)
     return 'interrupted';
   }
-  if (run.status !== 'queued') return 'dropped';
+  if (run.status !== 'queued') {
+    // 一度も running にならずに閉じられた実行(待ちすぎで失敗にされた、など)は、エージェントを呼んでいない。
+    // 一度でも running になった実行は、呼んだ可能性があるので、0 にはしない
+    if (!run.started_at) await recordNoUsage();
+    return 'dropped';
+  }
 
   // アップロードが済んだファイルだけを渡す
   const files = await db.query(
@@ -81,6 +105,7 @@ export async function processRun(deps: RunDeps, message: { runId?: unknown; thre
           now(),
         ],
       );
+      await recordNoUsage();
       return 'file_changed';
     }
   }
@@ -90,7 +115,11 @@ export async function processRun(deps: RunDeps, message: { runId?: unknown; thre
     `UPDATE app.runs SET status = 'running', started_at = $2 WHERE id = $1 AND status = 'queued'`,
     [runId, now()],
   );
-  if (started.rowCount === 0) return 'dropped';
+  if (started.rowCount === 0) {
+    // 直前まで queued だったので、エージェントは呼ばれていない
+    await recordNoUsage();
+    return 'dropped';
+  }
 
   let outcome: AgentOutcome;
   try {

@@ -3,7 +3,7 @@ import { api } from '../api';
 import { describeError } from '../api/errors';
 import type { Me, Thread } from '../api/types';
 import { formatDateTime } from '../format';
-import { isCostStopped, MAX_TITLE_LENGTH } from '../limits';
+import { costStop, MAX_TITLE_LENGTH } from '../limits';
 import { CostStoppedBanner } from './CostStoppedBanner';
 import { Link, navigate } from '../router';
 
@@ -77,7 +77,7 @@ export function ThreadListPage(props: { me: Me; onUsageChanged: () => void }) {
         </dl>
       </div>
 
-      {isCostStopped(me) && <CostStoppedBanner />}
+      <CostStoppedBanner kind={costStop(me)} />
 
       <form className="card row-form" onSubmit={create}>
         <label htmlFor="new-title">新しいスレッドの名前</label>
