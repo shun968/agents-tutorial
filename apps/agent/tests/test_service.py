@@ -147,10 +147,10 @@ def test_handle_rejects_bad_payload_before_any_aws_call(monkeypatch):
 def test_handle_wraps_result_and_errors(monkeypatch):
     for name in ["MEMORY_ID", "GATEWAY_URL", "CODE_INTERPRETER_ID", "FILES_BUCKET"]:
         monkeypatch.setenv(name, "https://gw.example.com/mcp" if name == "GATEWAY_URL" else "x")
-    monkeypatch.setattr(service, "run_agent", lambda request, settings: "ok")
+    monkeypatch.setattr(service, "run_agent", lambda request, settings, **kwargs: "ok")
     assert service.handle(make_payload()) == {"result": "ok"}
 
-    def boom(request, settings):
+    def boom(request, settings, **kwargs):
         raise RuntimeError("secret detail")
 
     monkeypatch.setattr(service, "run_agent", boom)
@@ -202,14 +202,14 @@ def test_handle_returns_timeout_error(monkeypatch):
     for name in ["MEMORY_ID", "GATEWAY_URL", "CODE_INTERPRETER_ID", "FILES_BUCKET"]:
         monkeypatch.setenv(name, "https://gw.example.com/mcp" if name == "GATEWAY_URL" else "x")
 
-    def timeout(request, settings):
+    def timeout(request, settings, **kwargs):
         raise RunTimeout("deadline exceeded")
 
     monkeypatch.setattr(service, "run_agent", timeout)
     result = service.handle(make_payload())
     assert set(result) == {"error"} and "タイムアウト" in result["error"]
 
-    def limit(request, settings):
+    def limit(request, settings, **kwargs):
         raise service.RunLimitReached("limit_turns")
 
     monkeypatch.setattr(service, "run_agent", limit)
@@ -363,7 +363,7 @@ def test_token_limit_stop_gives_a_clear_error(monkeypatch):
         run(session, lambda kwargs: SimpleNamespace(stop_reason="limit_total_tokens", message={"content": []}))
     assert session.agentcore.created == []
 
-    def stop(request, settings):
+    def stop(request, settings, **kwargs):
         raise service.RunLimitReached("limit_total_tokens")
 
     monkeypatch.setattr(service, "run_agent", stop)
@@ -375,3 +375,161 @@ def test_token_limit_stop_gives_a_clear_error(monkeypatch):
     assert load_settings().total_tokens_limit == 600_000
     monkeypatch.setenv("LIMIT_TOTAL_TOKENS", "1234")
     assert load_settings().total_tokens_limit == 1234
+
+
+# ---- usage(費用の見積もりのために、応答に付けるトークン数)
+
+
+def set_env(monkeypatch):
+    for name in ["MEMORY_ID", "GATEWAY_URL", "CODE_INTERPRETER_ID", "FILES_BUCKET"]:
+        monkeypatch.setenv(name, "https://gw.example.com/mcp" if name == "GATEWAY_URL" else "x")
+
+
+def handle_with(monkeypatch, behaviours, clock=None):
+    """service.handle を、にせの Agent で最後まで動かす。behaviours は、試みごとの (使用量, 結果か例外)。"""
+    from checker.limits import Deadline
+
+    set_env(monkeypatch)
+    session = FakeSession()
+    attempts = []
+
+    def factory(**kwargs):
+        class FakeAgent:
+            event_loop_metrics = SimpleNamespace(accumulated_usage={})
+
+            def __call__(self, content, limits):
+                used, outcome = behaviours[len(attempts)]
+                attempts.append(dict(limits))
+                self.event_loop_metrics.accumulated_usage = used
+                if isinstance(outcome, BaseException):
+                    raise outcome
+                if callable(outcome):
+                    outcome()
+                    return SimpleNamespace(stop_reason="end_turn", message={"content": [{"text": "late"}]})
+                return SimpleNamespace(stop_reason=outcome, message={"content": [{"text": "報告"}]})
+
+        return FakeAgent()
+
+    real = service.run_agent
+
+    def run_agent(request, settings, **kwargs):
+        if clock is not None:
+            kwargs["deadline"] = Deadline(270, clock)
+        return real(request, settings, session=session, agent_factory=factory, **kwargs)
+
+    monkeypatch.setattr(service, "run_agent", run_agent)
+    return service.handle(make_payload()), session, attempts
+
+
+def used(i, o, total=None):
+    return {"inputTokens": i, "outputTokens": o, "totalTokens": i + o if total is None else total}
+
+
+def test_success_carries_usage(monkeypatch):
+    response, _, _ = handle_with(monkeypatch, [(used(1200, 300), "end_turn")])
+    assert response == {"result": "報告", "usage": {"input_tokens": 1200, "output_tokens": 300}}
+
+
+def test_usage_sums_failed_first_attempt_and_retry(monkeypatch):
+    response, _, attempts = handle_with(
+        monkeypatch, [(used(1000, 50), validation_error()), (used(700, 200), "end_turn")]
+    )
+    assert response == {"result": "報告", "usage": {"input_tokens": 1700, "output_tokens": 250}}
+    assert attempts[1]["total_tokens"] == 600_000 - 1050
+
+
+@pytest.mark.parametrize("stop_reason", ["limit_turns", "limit_total_tokens"])
+def test_limit_stop_carries_usage(monkeypatch, stop_reason):
+    response, session, _ = handle_with(monkeypatch, [(used(5000, 900), stop_reason)])
+    assert set(response) == {"error", "usage"}
+    assert response["usage"] == {"input_tokens": 5000, "output_tokens": 900}
+    assert session.agentcore.created == []
+
+
+def test_exception_after_model_call_carries_usage(monkeypatch):
+    response, _, _ = handle_with(monkeypatch, [(used(800, 40), RuntimeError("tool blew up"))])
+    assert set(response) == {"error", "usage"}
+    assert response["usage"] == {"input_tokens": 800, "output_tokens": 40}
+
+
+def test_timeout_carries_usage(monkeypatch):
+    clock = Clock()
+
+    def pass_deadline():
+        clock.now = 300.0
+
+    response, _, _ = handle_with(monkeypatch, [(used(900, 10), pass_deadline)], clock=clock)
+    assert "タイムアウト" in response["error"]
+    assert response["usage"] == {"input_tokens": 900, "output_tokens": 10}
+
+
+def test_failure_after_deadline_carries_usage(monkeypatch):
+    clock2 = Clock()
+
+    def fail_late():
+        clock2.now = 300.0
+        raise RuntimeError("hook")
+
+    response, _, _ = handle_with(monkeypatch, [(used(10, 1), fail_late)], clock=clock2)
+    assert "タイムアウト" in response["error"] and response["usage"] == {"input_tokens": 10, "output_tokens": 1}
+
+
+def test_cache_tokens_count_as_input(monkeypatch):
+    # inputTokens にキャッシュ分が入っていない場合は、合計から出力を引いた値を使う
+    response, _, _ = handle_with(monkeypatch, [(used(100, 20, total=1120), "end_turn")])
+    assert response["usage"] == {"input_tokens": 1100, "output_tokens": 20}
+
+
+def test_no_usage_when_model_was_never_reached(monkeypatch):
+    assert "usage" not in service.handle(make_payload(thread_id="x"))
+
+    monkeypatch.delenv("MEMORY_ID", raising=False)
+    assert "usage" not in service.handle(make_payload())
+
+    set_env(monkeypatch)
+
+    def fail_before_model(request, settings, **kwargs):
+        raise RuntimeError("memory unavailable")
+
+    monkeypatch.setattr(service, "run_agent", fail_before_model)
+    assert set(service.handle(make_payload())) == {"error"}
+
+
+def test_broken_usage_collection_never_turns_success_into_error(monkeypatch):
+    class Broken:
+        def get(self, key):
+            raise RuntimeError("metrics changed shape")
+
+        def __bool__(self):
+            return True
+
+    response, session, _ = handle_with(monkeypatch, [(Broken(), "end_turn")])
+    assert response["result"] == "報告" and "error" not in response
+    assert len(session.agentcore.created) == 1
+
+    # 応答に付けるところで失敗しても、結果はそのまま返す
+    class BadUsage(service.RunUsage):
+        def as_dict(self):
+            raise RuntimeError("boom")
+
+    assert service._with_usage({"result": "ok"}, BadUsage()) == {"result": "ok"}
+
+
+def test_real_strands_metrics_field_names(request_obj):
+    """本物の Agent の集計から、入力と出力のトークンを読めることを確かめる。"""
+    from strands import Agent
+
+    from checker.tools import FileToolbox, build_tools
+
+    from .test_agent_loop import FakeGateway, Runner, ScriptedModel
+
+    agent = Agent(
+        model=ScriptedModel(),
+        tools=build_tools(FileToolbox(request_obj, FakeGateway(), "file-tools"), Runner()),
+        callback_handler=None,
+    )
+    agent("go")
+    usage = service.RunUsage()
+    usage.add_from(agent)
+    # にせのモデルは、2 回の呼び出しで、入力 1・出力 1 ずつを報告する
+    assert usage.as_dict() == {"input_tokens": 2, "output_tokens": 2}

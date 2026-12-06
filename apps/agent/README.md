@@ -28,6 +28,19 @@ uv run pytest      # テスト(AWS は呼ばない)
 環境変数: `MODEL_ID`、`MEMORY_ID`、`GATEWAY_URL`、`CODE_INTERPRETER_ID`、`FILES_BUCKET`、`LIMIT_CODE_RUNS`、`AWS_REGION`。
 任意: `GATEWAY_TARGET_NAME`(既定 `file-tools`)、`MCP_PROTOCOL_VERSION`(既定 `2025-11-25`)。
 
+## 応答
+
+```json
+{ "result": "…", "usage": { "input_tokens": 1200, "output_tokens": 300 } }
+{ "error": "…",  "usage": { "input_tokens": 1200, "output_tokens": 300 } }
+```
+
+`usage` は、1回の実行でモデルが使ったトークンの合計(画像なしでのやり直しをした場合は、両方の試みの合計)。
+成功でも失敗(上限での停止、タイムアウト、途中の例外)でも、モデルを呼ぶところまで進んでいれば付ける。
+入力の検証や記憶の読み込みで失敗した場合は、付けない。Strands の集計(`inputTokens`、`outputTokens`、`totalTokens`)から読む。
+キャッシュの読み書きが `inputTokens` に入っていない場合に備え、入力は `totalTokens - outputTokens` と比べて大きい方にする。
+モデルの呼び出しが途中で失敗した場合、その 1 回分は集計に入らない(Bedrock が数を返さないため)。
+
 ## 1回の実行の上限
 
 | 環境変数 | 既定 | 内容 |
