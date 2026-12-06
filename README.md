@@ -6,7 +6,7 @@ TBD
 
 ## Quick Start
 
-開発は、Claude Code と Codex CLI を入れたコンテナの中で行う。コンテナからの通信は、許可したドメインにだけ届く。しくみと根拠は[コーディングエージェントの制御境界](docs/agent-security-boundaries/README.md)にある。
+開発は、Claude Code と Codex CLI を入れたコンテナの中で行う。作業用のリポジトリはコンテナ専用で、ホストのリポジトリとは remote を介してやり取りする。コンテナからの通信は、許可したドメインにだけ届く。しくみと根拠は[コーディングエージェントの制御境界](docs/agent-security-boundaries/README.md)にある。
 
 ### 前提
 
@@ -22,15 +22,17 @@ TBD
 git clone https://github.com/shun968/agents-tutorial.git
 cd agents-tutorial
 
-# コンテナの中からは git の設定を変えられないため、先に設定しておく
+# コンテナは初回の起動時にこのリポジトリを clone し、次の設定を写すため、先に設定しておく
 git config --local user.name "<名前>"
 git config --local user.email "<メールアドレス>"
 git config --local push.default current
 
 # ビルドして起動し、境界が効いていることを確かめる(すべて PASS になる)
 docker compose -f container/compose.yaml up -d --build
-docker compose -f container/compose.yaml exec agent bash container/verify.sh
+docker compose -f container/compose.yaml exec -T agent bash -s < container/verify.sh
 ```
+
+clone されるのは、ホストがそのときいるブランチの、コミット済みの内容である。未コミットの変更と、git 管理外のファイルは持ち込まれない。
 
 コンテナに入り、使うツールにログインする。認証情報はコンテナ専用の volume に残る。
 
@@ -68,11 +70,19 @@ claude   # または codex
 # コンテナ: push する(新しいブランチでもそのまま push できる)
 git push
 
-# ホスト: 止める(ログイン状態は残る)
+# ホスト: 止める(ログイン状態と、コンテナ側のリポジトリは残る)
 docker compose -f container/compose.yaml down
 ```
 
-編集は、ホストのエディタでも行える。作業ツリーはホストとコンテナで共有している。
+コンテナのリポジトリとホストのリポジトリは、作業ツリーも `.git` も別である。ファイルの編集、コミット、ブランチの操作、push は、コンテナの中で行う。やり取りは次のように行う。
+
+| 向き | 方法 |
+|---|---|
+| コンテナ → ホスト | コンテナで `git push` し、ホストで `git pull` する |
+| ホスト → コンテナ(push 済み) | コンテナで `git pull` する |
+| ホスト → コンテナ(push 前) | ホストでコミットし、コンテナで `git pull host <ブランチ名>` を実行する。`host` は、読み取り専用で渡しているホストの `.git` を指す |
+
+`container/` の下のファイルは、ホストで編集する。コンテナの起動に使われるのは、ホストにある原本である。コンテナの中の `container/` は写しで、書き換えても境界は変わらない。コンテナから push された変更をホストで取り込むときは、`container/` の変更が含まれていないかを見る。
 
 ### コンテナの中でできないこと
 
@@ -81,8 +91,9 @@ docker compose -f container/compose.yaml down
 | できないこと | 代わりの方法 |
 |---|---|
 | 許可していないドメインへの通信(パッケージの取得を含む) | 下の「通信先を追加する」 |
-| `container/` の下のファイルの書き換え | ホストで編集し、再ビルドする |
-| git のフックの追加、`git config` での設定の変更 | ホストで設定し、`up -d` でコンテナを作り直す |
+| ホストの作業ツリーと `.git` の書き換え | 止めたままにする。変更は、push とホストでの `git pull` で渡す |
+| 境界を決めるファイル(`container/`)の変更の反映 | ホストで編集し、再ビルドする |
+| ホストの git 管理外のファイル(`.env` など)の読み書き | 止めたままにする |
 | `sudo` | 必要なパッケージを `container/agent/Dockerfile` に足し、再ビルドする |
 | このリポジトリ以外への push | 止めたままにする |
 
@@ -107,4 +118,12 @@ docker compose -f container/compose.yaml exec proxy \
   sh -c 'grep DENIED /var/log/squid/access.log | tail -20'
 ```
 
-それ以外は `container/verify.sh` を実行し、`FAIL` になった項目を見る。残っている制約は[現状とギャップ](docs/agent-security-boundaries/details/current-state.md)にまとめてある。
+コンテナのリポジトリをホストの状態から作り直すときは、コンテナ側に push していない作業がないことを確かめてから、volume を消して起動し直す。
+
+```bash
+docker compose -f container/compose.yaml down
+docker volume rm agents-tutorial-workspace
+docker compose -f container/compose.yaml up -d
+```
+
+それ以外も `container/verify.sh` を「初回のセットアップ」の方法で実行し、`FAIL` になった項目を見る。残っている制約は[現状とギャップ](docs/agent-security-boundaries/details/current-state.md)にまとめてある。

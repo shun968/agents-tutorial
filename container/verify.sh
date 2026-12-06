@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # agent コンテナの中で実行し、出口がプロキシだけになっていることを確かめる。
-#   docker compose -f container/compose.yaml exec agent \
-#     bash container/verify.sh
+# ホストにある原本を、標準入力で渡して実行する(コンテナの中の写しは、エージェントが書き換えられる)。
+#   docker compose -f container/compose.yaml exec -T agent \
+#     bash -s < container/verify.sh
 set -u
 
 failed=0
@@ -60,12 +61,17 @@ expect ok "Claude Code の管理設定で、サンドボックスが有効にな
   /etc/claude-code/managed-settings.json
 expect ng "Claude Code の管理設定を書き換えられない" \
   test -w /etc/claude-code/managed-settings.json
-expect ng "境界を決めるファイルの原本(container/)を書き換えられない" \
-  touch /workspaces/agents-tutorial/container/.verify-probe
-expect ng "git のフックを置けない" \
-  touch /workspaces/agents-tutorial/.git/hooks/.verify-probe
-expect ng "git の設定を書き換えられない" \
-  git -C /workspaces/agents-tutorial config core.hooksPath /tmp/verify-probe
+# 作業用のリポジトリはコンテナ専用の volume に置き、ホストの作業ツリーは渡していない。
+# ホストから渡すのは、clone の元にする .git(読み取り専用)だけである
+expect ok "作業用のリポジトリが、コンテナ専用の volume である" \
+  grep -q 'volumes/agents-tutorial-workspace/_data /workspaces/agents-tutorial ' /proc/self/mountinfo
+expect ok "コンテナ専用のリポジトリで git が動く" \
+  git -C /workspaces/agents-tutorial rev-parse HEAD
+expect ng "ホストの .git(clone の元)を書き換えられない" \
+  touch /mnt/host-git/.verify-probe
+expect ok "ホストから渡しているディレクトリは、読み取り専用の .git だけである" \
+  test "$(awk '$4 != "/" && $4 !~ /\/(volumes|containers)\// && $4 !~ /docker-init$/ { print $5, substr($6, 1, 2) }' /proc/self/mountinfo)" \
+  = "/mnt/host-git ro"
 
 if [ "${failed}" -ne 0 ]; then
   echo "確認に失敗した項目がある" >&2

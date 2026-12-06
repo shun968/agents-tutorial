@@ -225,19 +225,19 @@ services:
 
 `allowUnsandboxedCommands: false` は、エージェントがサンドボックスなしで再実行するのを止めるために入れている([Claude Code のサンドボックス](claude-code.md))。`permissions.deny` は、サンドボックスの外で動く Read ツールから認証情報を読めなくするために入れている。
 
-`container/compose.yaml`(境界を決めるファイルと、git のフックを書き換えられないようにする mount):
+`container/compose.yaml`(作業用のリポジトリをコンテナ専用にし、ホストの作業ツリーを渡さない mount):
 
 ```yaml
 services:
   agent:
     volumes:
-      - ..:/workspaces/agents-tutorial
-      - .:/workspaces/agents-tutorial/container:ro
-      - ../.git/hooks:/workspaces/agents-tutorial/.git/hooks:ro
-      - ../.git/config:/workspaces/agents-tutorial/.git/config:ro
+      - workspace:/workspaces/agents-tutorial
+      - ../.git:/mnt/host-git:ro
 ```
 
-git の設定を読み取り専用にしているため、remote や user の設定はホスト側で行う。ホスト側で変えたら、コンテナを作り直して反映する。
+作業用のリポジトリ(作業ツリーと `.git`)は、コンテナ専用の named volume に置いている。volume が空のときだけ、起動時に `seed-repo` がホストの `.git`(`/mnt/host-git`)から clone する。ホストの作業ツリーは渡していないので、境界を決める `container/` の原本、ホストの `.git` のフックと設定、git 管理外のファイルに、コンテナから書き込めない。コンテナでの変更は、push したものをホストで取り込んだときにだけホストへ届く。
+
+当初は、ホストの作業ツリーを書き込み可で mount し、その上に `container/`、`.git/hooks`、`.git/config` を読み取り専用で重ねていた。この方法は、ホスト側の操作で外れた。`git config` はファイルを上書きせず、新しいファイルに置き換える。mount は元のファイルの実体に結び付いているため、置き換わると外れ、書き込み可の作業ツリー越しに新しいファイルが見える。`container/` がないブランチへ切り替えたときも、同じ理由で外れた。`docker inspect` の表示は読み取り専用のままだった。いまの構成には、書き込み可の mount の上に重ねた mount がない。
 
 ## 影響
 
@@ -273,7 +273,7 @@ git の設定を読み取り専用にしているため、remote や user の設
 
 ## 実機で確かめた結果
 
-2026-12-06 に、`docker compose -f container/compose.yaml up -d --build` で起動して確かめた。確認の項目は `container/verify.sh` にまとめてあり、18項目すべてに通る。Claude Code と Codex CLI は、これまでの volume に残っていた認証情報でログイン済みの状態である。
+2026-12-06 に、`docker compose -f container/compose.yaml up -d --build` で起動して確かめた。確認の項目は `container/verify.sh` にまとめてあり、19項目すべてに通る。Claude Code と Codex CLI は、これまでの volume に残っていた認証情報でログイン済みの状態である。
 
 **確認を受けて変更した設定**
 
@@ -281,7 +281,7 @@ git の設定を読み取り専用にしているため、remote や user の設
 |---|---|
 | 許可ドメインに `platform.claude.com` を追加 | Claude Code のバイナリに、OAuth の認可とトークン更新の接続先として入っている。許可していないと、プロキシが 403 で拒否する |
 | `CLAUDE_CONFIG_DIR` を volume の中(`/home/vscode/.claude`)に設定 | `~/.claude.json`(初回設定やプロジェクトごとの状態)が volume の外にあり、コンテナを作り直すたびに初期化されていた |
-| `container/`、`.git/hooks`、`.git/config` を読み取り専用で mount | 許可ドメインや管理設定の原本が作業ツリーにあり、コンテナの中から書き換えられた。git のフックと、設定の `core.hooksPath` などは、ホストで `git` を実行したときにホスト側で動く |
+| 作業用のリポジトリをコンテナ専用の volume に clone し、ホストの作業ツリーを渡さない | 許可ドメインや管理設定の原本が作業ツリーにあり、コンテナの中から書き換えられた。git のフックと、設定の `core.hooksPath` などは、ホストで `git` を実行したときにホスト側で動く。読み取り専用の mount を重ねて守る方法は、ホスト側の操作で外れた |
 | 許可ドメインに、調査で参照するドキュメントの7ドメインを追加 | プロジェクト設定が WebFetch を許可しているドメインを、プロキシ用コンテナが拒否していた |
 | 管理設定の `permissions.deny` に、認証情報の2ファイルの Read と Edit を追加 | deny していないホームのファイルは、サンドボックスの外で動く Read ツールで読めた |
 | `security_opt` に `systempaths=unconfined` と `no-new-privileges:true` を追加し、Claude Code のサンドボックスの設定を `/etc/claude-code/managed-settings.json` としてイメージに追加 | Claude Code のサンドボックスを起動するため(下の「サンドボックスの起動」) |
@@ -354,7 +354,9 @@ Claude Code のサンドボックスが起動しない原因は2段あった([�
 | Write ツールで、`.git/hooks` と `~/.claude` の下にファイルを作る(承認なし) | 「機微なファイル」として承認を求められ、書かれない |
 | WebFetch で、プロキシ用コンテナが許可していないドメインを取得する(`docs.aws.amazon.com` を許可する前に試した) | 失敗(proxy refused the connection) |
 | WebFetch で、`github.com` を取得する | 成功。サンドボックスの `allowedDomains` ではなく、プロキシ用コンテナの許可だけが効く |
-| シェルから、`container/` の下と `.git/hooks` へ書き込む。`git config` で設定を変える | 失敗(読み取り専用) |
+| シェルから、`container/` の下と作業ツリーの直下へ書き込む(作業用のリポジトリを clone する構成) | コンテナ側の volume に書かれ、ホストの作業ツリーには現れない |
+| コンテナを作り直す(同じ構成) | volume は残り、clone し直されない |
+| コンテナの中で `git fetch host` を実行する(同じ構成) | 成功。ホストのコミットを、読み取り専用の `.git` から取り込める |
 
 **実行時の通信**
 
