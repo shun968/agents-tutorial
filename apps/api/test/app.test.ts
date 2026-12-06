@@ -173,6 +173,34 @@ describe('招待の確認', () => {
   });
 });
 
+describe('Cache-Control', () => {
+  it('すべての応答に no-store を付ける(成功、204、エラー、401、403、404、429、500、/api の外)', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const { call, deps } = setup((sql, params) => {
+      if (sql.includes('count(*)') && sql.includes('app.threads')) return [{ n: 20 }];
+      if (sql.includes('app.thread_members') && sql.startsWith('SELECT user_sub')) throw new Error('db down');
+      return base(sql, params);
+    });
+    const responses: [number, Response][] = [
+      [200, await call('GET', '/users', owner)],
+      [204, await call('DELETE', `/threads/${THREAD}`, owner)],
+      [400, await call('POST', '/threads', owner, { title: '' })],
+      [401, await call('GET', '/me', undefined)],
+      [403, await call('GET', '/me', { sub: 'x' })],
+      [404, await call('GET', `/threads/${THREAD}`, stranger)],
+      [404, await call('GET', '/nothing', owner)],
+      [404, await createApp(deps).request('/outside')],
+      [429, await call('POST', '/threads', owner, { title: 'a' })],
+      [500, await call('GET', `/threads/${THREAD}`, owner)],
+    ];
+    for (const [status, res] of responses) {
+      expect([status, res.status, res.headers.get('cache-control')]).toEqual([status, status, 'no-store']);
+    }
+    vi.restoreAllMocks();
+  });
+});
+
 describe('スレッドへのアクセス', () => {
   it('共有されていない利用者には、すべて 404', async () => {
     const { call, deps } = setup(base);

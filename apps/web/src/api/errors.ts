@@ -75,7 +75,16 @@ export function messageFor(status: number, code: string, serverMessage?: string)
   return `エラーが起きました(${status})。`;
 }
 
-// 応答の本文は { error, message } の形。そうでない応答(API Gateway 自身のエラーなど)も受ける
+// API の手前(CloudFront と WAF)が返した 403 / 429 に付けるコード。
+// API 自身の 403 / 429 は、必ず JSON の error を持つので、それがないものを手前の制限として扱う
+export const EDGE_BLOCKED = 'edge_blocked';
+export const EDGE_BLOCKED_MESSAGE = 'アクセスが集中しているか、一時的に制限されています。しばらく待ってから、もう一度お試しください。';
+
+export function isEdgeBlocked(e: unknown): boolean {
+  return e instanceof ApiError && e.code === EDGE_BLOCKED;
+}
+
+// 応答の本文は { error, message } の形。そうでない応答(CloudFront や WAF が返すエラーなど)も受ける
 export function errorFromBody(status: number, body: unknown): ApiError {
   let code = '';
   let serverMessage: string | undefined;
@@ -87,6 +96,7 @@ export function errorFromBody(status: number, body: unknown): ApiError {
       if (typeof b.message === 'string' && b.message !== '') serverMessage = b.message;
     }
   }
+  if (code === '' && (status === 403 || status === 429)) return new ApiError(status, EDGE_BLOCKED, EDGE_BLOCKED_MESSAGE);
   return new ApiError(status, code, messageFor(status, code, serverMessage));
 }
 

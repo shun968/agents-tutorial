@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { ApiError, AuthRequiredError, describeError, errorFromBody, messageFor, NetworkError, toNetworkError } from './errors';
+import { ApiError, AuthRequiredError, describeError, EDGE_BLOCKED_MESSAGE, errorFromBody, isEdgeBlocked, messageFor, NetworkError, toNetworkError } from './errors';
 import { parseConfig } from '../config';
 import { buildUploadForm, createHttpApi, sha256Hex } from './http';
 
@@ -47,9 +47,32 @@ describe('エラーの文', () => {
   it('知らないコードは、サーバーの文を使い、なければ状態ごとの文にする', () => {
     expect(errorFromBody(400, { error: 'invalid_title', message: '名前は 100 文字までです。' }).message).toBe('名前は 100 文字までです。');
     expect(errorFromBody(400, { error: 'invalid_title' }).message).toContain('入力');
-    // API Gateway 自身の応答({"message":"..."} だけ)は、英語なので使わない
-    expect(errorFromBody(429, { message: 'Too Many Requests' }).message).toContain('少し待って');
+    // error のない応答の message(英語のことがある)は使わない
+    expect(errorFromBody(400, { message: 'Bad Request' }).message).toContain('入力');
     expect(errorFromBody(503, null).message).toContain('サーバー');
+  });
+
+  it('本文が JSON でない 403 / 429(CloudFront や WAF の制限)は、権限のエラーにしない', () => {
+    for (const status of [403, 429]) {
+      for (const body of [undefined, null, '<html>Request blocked</html>', { message: 'Forbidden' }, {}]) {
+        const err = errorFromBody(status, body);
+        expect(err.message).toBe(EDGE_BLOCKED_MESSAGE);
+        expect(err.message).not.toContain('権限');
+        expect(isEdgeBlocked(err)).toBe(true);
+      }
+    }
+  });
+
+  it('API が返した 403 / 429(JSON の error つき)は、これまでどおりの文にする', () => {
+    expect(errorFromBody(403, { error: 'not_invited', message: 'x' }).message).toContain('招待');
+    expect(errorFromBody(403, { error: 'forbidden' }).message).toBe('この操作を行う権限がありません。');
+    expect(errorFromBody(403, { error: 'forbidden', message: '所有者だけが削除できます。' }).message).toBe('所有者だけが削除できます。');
+    expect(errorFromBody(429, { error: 'limit_daily_runs', message: 'x' }).message).toContain('1日');
+    expect(errorFromBody(429, { error: 'rate_limited' }).message).toContain('利用が集中');
+    expect(isEdgeBlocked(errorFromBody(403, { error: 'forbidden' }))).toBe(false);
+    expect(isEdgeBlocked(errorFromBody(429, { error: 'limit_daily_runs' }))).toBe(false);
+    // ほかの状態は、本文がなくても、手前の制限として扱わない
+    expect(isEdgeBlocked(errorFromBody(503, null))).toBe(false);
   });
 
   it('fetch の失敗と時間切れだけを、通信の失敗にする', () => {
@@ -159,6 +182,14 @@ describe('API の呼び出し', () => {
     const { api, deps } = setup([json(403, { error: 'not_invited', message: 'x' })]);
     await expect(api.getMe()).rejects.toMatchObject({ status: 403, code: 'not_invited' });
     expect(deps.onNotInvited).toHaveBeenCalledOnce();
+  });
+
+  it('HTML の 403 が返っても、手前の制限のエラーになり、招待の扱いにしない', async () => {
+    const { api, deps } = setup([new Response('<html>403 Forbidden</html>', { status: 403, headers: { 'Content-Type': 'text/html' } }), new Response(null, { status: 429 })]);
+    await expect(api.getMe()).rejects.toMatchObject({ status: 403, code: 'edge_blocked', message: EDGE_BLOCKED_MESSAGE });
+    await expect(api.getThread('t1')).rejects.toMatchObject({ status: 429, code: 'edge_blocked' });
+    expect(deps.onNotInvited).not.toHaveBeenCalled();
+    expect(deps.onSignedOut).not.toHaveBeenCalled();
   });
 
   it('上限のエラーは、コードつきの ApiError になる', async () => {
