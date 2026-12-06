@@ -53,6 +53,28 @@ variable "budget_thresholds_usd" {
   default     = [3, 7]
 }
 
+variable "monthly_cost_stop_usd" {
+  description = "月の費用がこの額(ドル)に達したら、新しい実行を止める。アプリの推定と、AWS Budgets の実績の両方で使う"
+  type        = number
+  default     = 7
+}
+
+variable "cost_estimate" {
+  description = "アプリが月の費用を推定するための単価(ドル)。Bedrock の実際の単価に合わせて直す"
+  type = object({
+    input_per_mtok   = number
+    output_per_mtok  = number
+    per_run_overhead = number
+    reserve_per_run  = number
+  })
+  default = {
+    input_per_mtok   = 0.11  # 入力 100 万トークンあたり(地域プロファイルの 10% 増しを含む)
+    output_per_mtok  = 0.55  # 出力 100 万トークンあたり
+    per_run_overhead = 0.005 # 1回の実行の、モデル以外の費用(Runtime、Code Interpreter など)
+    reserve_per_run  = 0.05  # トークン量がまだ分からない実行に、仮に見込む額
+  }
+}
+
 # ---- モデルと利用量の上限 ----
 
 variable "model_id" {
