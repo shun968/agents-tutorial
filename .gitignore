@@ -17,5 +17,8 @@ secrets/
 crash.log
 infra/.build/
 
+# 手元だけに置く文書
+docs/agentcore-requirements/
+
 # Python のキャッシュ
 __pycache__/
