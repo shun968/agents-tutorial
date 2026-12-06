@@ -3,7 +3,7 @@
 // apps/api と apps/worker は、このファイルを同じ内容で持つ(共有パッケージにしない)。
 import { DeleteEventCommand, ListEventsCommand } from '@aws-sdk/client-bedrock-agentcore';
 import { DeleteObjectsCommand, ListObjectsV2Command } from '@aws-sdk/client-s3';
-import type { Db } from './db';
+import type { Db, Queryable } from './db';
 
 // 記憶は、スレッドごとのセッションに持つ。actorId は固定
 export const MEMORY_ACTOR_ID = 'thread';
@@ -62,26 +62,41 @@ export async function deleteMemorySession(
 
 const MEMBER_CHUNK = 1000;
 
-export async function deleteThreadRows(db: Db, threadId: string): Promise<void> {
+const deleteMemberChunk = (q: Queryable, threadId: string) =>
+  q.query(
+    `DELETE FROM app.thread_members
+      WHERE thread_id = $1
+        AND user_sub IN (SELECT user_sub FROM app.thread_members WHERE thread_id = $1 LIMIT ${MEMBER_CHUNK})`,
+    [threadId],
+  );
+
+// スレッドの行を消す。idleBefore を渡すと、最後の動きがそれより前のスレッドだけを消す。
+// 消したら true。条件に合わなかったら、何も消さずに false
+export async function deleteThreadRows(db: Db, threadId: string, idleBefore?: Date): Promise<boolean> {
   // DSQL は、1つのトランザクションで 3,000 行までしか変更できない。
-  // メンバーは人数に上限がないので、先に分けて消す
-  for (;;) {
-    const res = await db.query(
-      `DELETE FROM app.thread_members
-        WHERE thread_id = $1
-          AND user_sub IN (SELECT user_sub FROM app.thread_members WHERE thread_id = $1 LIMIT ${MEMBER_CHUNK})`,
-      [threadId],
-    );
-    if ((res.rowCount ?? 0) < MEMBER_CHUNK) break;
-  }
-  // ファイルと実行は、上限(5 と 10)があるので少ない。スレッドの行と一緒に消す。
+  // ファイルと実行は、上限(5 と 10)があるので少ない。メンバーは人数に上限がないので、分けて消す。
   // usage_runs は消さない(スレッドを消しても、利用量の上限を戻さない)
-  await db.tx(async (q) => {
-    await q.query('DELETE FROM app.thread_members WHERE thread_id = $1', [threadId]);
+  const deleted = await db.tx(async (q) => {
+    // スレッドの行への書き込みなので、並行する指示やファイルの追加(行を更新する)とは競合する
+    const thread = idleBefore
+      ? await q.query(
+          'DELETE FROM app.threads WHERE id = $1 AND coalesce(last_run_at, created_at) < $2',
+          [threadId, idleBefore],
+        )
+      : await q.query('DELETE FROM app.threads WHERE id = $1', [threadId]);
+    if (idleBefore && thread.rowCount === 0) return false;
     await q.query('DELETE FROM app.files WHERE thread_id = $1', [threadId]);
     await q.query('DELETE FROM app.runs WHERE thread_id = $1', [threadId]);
-    await q.query('DELETE FROM app.threads WHERE id = $1', [threadId]);
+    await deleteMemberChunk(q, threadId);
+    return true;
   });
+  if (!deleted) return false;
+  // 残りのメンバー(スレッドの行がないので、もう誰からも見えない)
+  for (;;) {
+    const res = await deleteMemberChunk(db, threadId);
+    if ((res.rowCount ?? 0) < MEMBER_CHUNK) break;
+  }
+  return true;
 }
 
 export interface ThreadDeletionDeps {
@@ -92,9 +107,25 @@ export interface ThreadDeletionDeps {
   memoryId: string;
 }
 
-// スレッドの行を最後に消す。途中で失敗しても、スレッドが残るので、もう一度消せる
-export async function deleteThread(deps: ThreadDeletionDeps, threadId: string): Promise<void> {
-  await deleteS3Prefix(deps.s3, deps.bucket, threadPrefix(threadId));
+// スレッドの行を最後に消す。途中で失敗しても、スレッドが残るので、もう一度消せる。
+// idleBefore は、日次の掃除が渡す。選んだあとに新しい指示が来たスレッドは、消さずに false を返す
+export async function deleteThread(
+  deps: ThreadDeletionDeps,
+  threadId: string,
+  idleBefore?: Date,
+): Promise<boolean> {
+  if (idleBefore) {
+    const idle = await deps.db.query(
+      'SELECT 1 FROM app.threads WHERE id = $1 AND coalesce(last_run_at, created_at) < $2',
+      [threadId, idleBefore],
+    );
+    if (idle.rows.length === 0) return false;
+  }
+  const prefix = threadPrefix(threadId);
+  await deleteS3Prefix(deps.s3, deps.bucket, prefix);
   await deleteMemorySession(deps.agentcore, deps.memoryId, threadId);
-  await deleteThreadRows(deps.db, threadId);
+  if (!(await deleteThreadRows(deps.db, threadId, idleBefore))) return false;
+  // 行を消すまでの間に、発行済みの署名付き URL で置かれたファイルを消す
+  await deleteS3Prefix(deps.s3, deps.bucket, prefix);
+  return true;
 }

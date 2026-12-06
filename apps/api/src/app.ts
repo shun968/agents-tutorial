@@ -5,6 +5,7 @@ import {
   allowedGroupsOf,
   getThreadAccess,
   identityFromClaims,
+  isIdToken,
   isInvited,
   type Identity,
   type ThreadAccess,
@@ -16,14 +17,15 @@ import { isUuid, type Db, type Queryable, type Row } from './db';
 import { HttpError, notFound } from './errors';
 import { checkFileLimit, checkRunLimits, checkThreadLimit, limitError } from './limits';
 import { threadPrefix } from './thread-deletion';
-import { jstDayStart, jstMonthStart } from './time';
+import { failStaleRuns, staleRunError } from './stale-runs';
+import { jstDayStart, jstMonthKey, jstMonthStart } from './time';
 
 export interface Deps {
   db: Db;
   aws: Aws;
   config: Config;
   // S3 のファイル、記憶、行を消す(thread-deletion.ts)
-  deleteThread(threadId: string): Promise<void>;
+  deleteThread(threadId: string): Promise<unknown>;
   now?: () => Date;
 }
 
@@ -110,7 +112,11 @@ export function createApp(deps: Deps) {
 
   // 招待されていない利用者は、DSQL に触る前に、ここで断る
   app.use('*', async (c, next) => {
-    const user = identityFromClaims(c.env?.event?.requestContext?.authorizer?.jwt?.claims);
+    const claims = c.env?.event?.requestContext?.authorizer?.jwt?.claims;
+    if (!isIdToken(claims)) {
+      throw new HttpError(401, 'invalid_token', 'ID トークンで呼び出してください。ログインし直してください。');
+    }
+    const user = identityFromClaims(claims);
     if (!user || !isInvited(user.groups, config.allowedGroups)) {
       throw new HttpError(
         403,
@@ -132,11 +138,34 @@ export function createApp(deps: Deps) {
     return access;
   }
 
-  // 書き込みのトランザクションの中で呼ぶ。スレッドの行を、書き込んだものとして扱わせる。
-  // 並行する削除や追加と競合したら、どちらかがコミットで失敗して、やり直しになる
-  async function lockThread(q: Queryable, threadId: string): Promise<void> {
-    const res = await q.query('SELECT id FROM app.threads WHERE id = $1 FOR UPDATE', [threadId]);
-    if (res.rows.length === 0) throw notFound();
+  // DSQL が見つけるのは、同じ行への書き込みどうしの競合だけ。「数えてから足す」は、そのままでは
+  // 並行する呼び出しがどちらも通ってしまう。数える前に、共通の行に実際に書き込んで、
+  // 並行するトランザクションの片方をコミットで失敗させる(db.tx がやり直し、数え直す)。
+
+  // スレッドの行に書き込む。スレッドごとの上限(ファイル、指示)と、並行する削除に対して使う
+  async function lockThread(q: Queryable, threadId: string, lastRunAt?: Date): Promise<void> {
+    const res = lastRunAt
+      ? await q.query('UPDATE app.threads SET version = version + 1, last_run_at = $2 WHERE id = $1', [
+          threadId,
+          lastRunAt,
+        ])
+      : await q.query('UPDATE app.threads SET version = version + 1 WHERE id = $1', [threadId]);
+    if (res.rowCount === 0) throw notFound();
+  }
+
+  // app.locks の行に書き込む。利用者ごとの上限と、月の上限に対して使う
+  async function bumpLock(q: Queryable, key: string): Promise<void> {
+    const res = await q.query('UPDATE app.locks SET version = version + 1 WHERE key = $1', [key]);
+    if (res.rowCount !== 0) return;
+    try {
+      await q.query('INSERT INTO app.locks (key, version) VALUES ($1, 1)', [key]);
+    } catch (err) {
+      // 並行する呼び出しが、先に同じ行を作った。競合として扱い、やり直させる
+      if ((err as { code?: string }).code === '23505') {
+        throw Object.assign(new Error('lock row was created concurrently'), { code: '40001' });
+      }
+      throw err;
+    }
   }
 
   async function readBody(c: { req: { json(): Promise<unknown> } }): Promise<Record<string, unknown>> {
@@ -236,6 +265,7 @@ export function createApp(deps: Deps) {
     }
     const id = randomUUID();
     const row = await db.tx(async (q) => {
+      await bumpLock(q, `user:${user.sub}`);
       const owned = await count(q, 'SELECT count(*)::int AS n FROM app.threads WHERE owner_sub = $1', [
         user.sub,
       ]);
@@ -260,9 +290,14 @@ export function createApp(deps: Deps) {
         ORDER BY created_at, id`,
       [thread.id, pendingExpiry()],
     );
-    const runs = await db.query('SELECT * FROM app.runs WHERE thread_id = $1 ORDER BY created_at, id', [
-      thread.id,
-    ]);
+    const selectRuns = () =>
+      db.query('SELECT * FROM app.runs WHERE thread_id = $1 ORDER BY created_at, id', [thread.id]);
+    let runs = await selectRuns();
+    // 止まったままの実行があれば、失敗として閉じてから返す(画面が待ち続けないように)
+    if (runs.rows.some((r) => staleRunError(r as any, now()) !== null)) {
+      await failStaleRuns(db, now(), thread.id);
+      runs = await selectRuns();
+    }
     return c.json({
       thread: toThread(thread, role),
       members: await listMembers(thread.id),
@@ -334,14 +369,16 @@ export function createApp(deps: Deps) {
     const { thread } = await requireAccess(c.get('user'), c.req.param('id'));
     const file = await findFile(thread.id, c.req.param('fileId'));
     if (file.status === 'ready') return c.json({ file: toFile(file) });
-    const size = await aws.objectSize(file.s3_key);
-    if (size === null) {
+    const info = await aws.objectInfo(file.s3_key);
+    if (info === null) {
       throw new HttpError(409, 'file_not_uploaded', 'ファイルが、まだアップロードされていません。');
     }
     const res = await db.query(
-      `UPDATE app.files SET status = 'ready', size_bytes = $3
+      // ETag を控える。署名付きの POST は 5 分の間もう一度使えるので、
+      // あとで中身が置き換えられていないかを、ワーカーが実行の前に確かめる
+      `UPDATE app.files SET status = 'ready', size_bytes = $3, etag = $4
         WHERE id = $1 AND thread_id = $2 RETURNING *`,
-      [file.id, thread.id, size],
+      [file.id, thread.id, info.size, info.etag],
     );
     if (!res.rows[0]) throw notFound();
     return c.json({ file: toFile(res.rows[0]) });
@@ -371,9 +408,10 @@ export function createApp(deps: Deps) {
     // 上限の判定、実行と利用量の追加、last_run_at の更新を、1つのトランザクションで行う
     const row = await db.tx(async (q) => {
       const at = now();
-      // スレッドの行を更新するので、同じスレッドへの並行する指示や削除とは、競合してやり直しになる
-      const touched = await q.query('UPDATE app.threads SET last_run_at = $2 WHERE id = $1', [thread.id, at]);
-      if (touched.rowCount === 0) throw notFound();
+      // 数える前に、スレッド、送る本人、今月の行に書き込む
+      await lockThread(q, thread.id, at);
+      await bumpLock(q, `user:${user.sub}`);
+      await bumpLock(q, `month:${jstMonthKey(at)}`);
       const over = checkRunLimits(
         {
           threadRuns: await count(q, 'SELECT count(*)::int AS n FROM app.runs WHERE thread_id = $1', [

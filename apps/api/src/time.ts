@@ -12,3 +12,8 @@ export function jstMonthStart(now: Date): Date {
   const j = new Date(now.getTime() + JST_OFFSET_MS);
   return new Date(Date.UTC(j.getUTCFullYear(), j.getUTCMonth(), 1) - JST_OFFSET_MS);
 }
+
+// 日本時間の年月("2026-12")。月ごとのロックの行のキーに使う
+export function jstMonthKey(now: Date): string {
+  return new Date(now.getTime() + JST_OFFSET_MS).toISOString().slice(0, 7);
+}

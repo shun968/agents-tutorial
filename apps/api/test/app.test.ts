@@ -37,7 +37,19 @@ function fakeDb(handler: Handler) {
     const rows = handler(sql, params) ?? [];
     return { rows, rowCount: rows.length };
   };
-  const db: Db = { query, tx: (fn) => fn({ query }) };
+  // 本物と同じく、競合(40001)なら最初からやり直す
+  const db: Db = {
+    query,
+    tx: async (fn) => {
+      for (let attempt = 0; ; attempt++) {
+        try {
+          return await fn({ query });
+        } catch (err) {
+          if ((err as { code?: string }).code !== '40001' || attempt >= 2) throw err;
+        }
+      }
+    },
+  };
   return { db, log };
 }
 
@@ -48,7 +60,7 @@ function fakeAws(): Aws {
       fields: { key, 'Content-Type': contentType },
     })),
     presignDownload: vi.fn(async () => 'https://s3.example/get'),
-    objectSize: vi.fn(async () => 123),
+    objectInfo: vi.fn(async () => ({ size: 123, etag: '"abc"' })),
     deleteObject: vi.fn(async () => {}),
     enqueueRun: vi.fn(async () => {}),
     listGroupUsers: vi.fn(async () => [
@@ -75,9 +87,9 @@ function setup(handler: Handler) {
   return { deps, log, call };
 }
 
-const owner = { sub: 'owner', email: 'o@example.com', name: 'Owner', 'cognito:groups': '[members]' };
-const member = { sub: 'friend', email: 'f@example.com', name: 'Friend', 'cognito:groups': '[members]' };
-const stranger = { sub: 'stranger', email: 's@example.com', name: 'S', 'cognito:groups': '[members]' };
+const owner = { token_use: 'id', sub: 'owner', email: 'o@example.com', name: 'Owner', 'cognito:groups': '[members]' };
+const member = { token_use: 'id', sub: 'friend', email: 'f@example.com', name: 'Friend', 'cognito:groups': '[members]' };
+const stranger = { token_use: 'id', sub: 'stranger', email: 's@example.com', name: 'S', 'cognito:groups': '[members]' };
 
 const threadRow = { id: THREAD, owner_sub: 'owner', owner_name: 'Owner', title: 't', created_at: NOW, last_run_at: null };
 
@@ -86,8 +98,8 @@ const base: Handler = (sql, params) => {
   if (sql.includes('FROM app.threads t') && sql.includes('is_member')) {
     return params[0] === THREAD ? [{ ...threadRow, is_member: params[1] === 'friend' }] : [];
   }
-  if (sql.includes('FOR UPDATE')) return [{ id: THREAD }];
   if (sql.startsWith('UPDATE app.threads')) return [{}];
+  if (sql.startsWith('UPDATE app.locks')) return [{}];
   if (sql.includes('count(*)')) return [{ n: 0 }];
   return undefined;
 };
@@ -95,12 +107,22 @@ const base: Handler = (sql, params) => {
 describe('招待の確認', () => {
   it('グループに入っていない利用者は、DSQL に触る前に 403', async () => {
     const { call, log } = setup(base);
-    for (const claims of [{ sub: 'x', email: 'x@example.com' }, { sub: 'x', 'cognito:groups': '[other]' }, undefined]) {
-      const res = await call('GET', '/me', claims);
+    for (const claims of [{ sub: 'x', email: 'x@example.com' }, { sub: 'x', 'cognito:groups': '[other]' }]) {
+      const res = await call('GET', '/me', { token_use: 'id', ...claims });
       expect(res.status).toBe(403);
       expect((await res.json()).error).toBe('not_invited');
     }
-    expect((await call('GET', `/threads/${THREAD}`, { sub: 'x' })).status).toBe(403);
+    expect((await call('GET', `/threads/${THREAD}`, { token_use: 'id', sub: 'x' })).status).toBe(403);
+    expect(log).toHaveLength(0);
+  });
+
+  it('ID トークンでなければ(アクセストークンなど)、DSQL に触る前に 401', async () => {
+    const { call, log } = setup(base);
+    for (const claims of [{ ...owner, token_use: 'access' }, { ...owner, token_use: undefined }, undefined]) {
+      const res = await call('GET', '/me', claims);
+      expect(res.status).toBe(401);
+      expect((await res.json()).error).toBe('invalid_token');
+    }
     expect(log).toHaveLength(0);
   });
 
@@ -251,6 +273,105 @@ describe('スレッドとファイルの上限', () => {
     await call('GET', `/threads/${THREAD}`, owner);
     const list = log.find((l) => l.sql.includes("status = 'ready' OR created_at >="));
     expect((list?.params[1] as Date).toISOString()).toBe('2026-12-06T02:50:00.000Z');
+  });
+});
+
+describe('並行する呼び出しで上限を超えないための書き込み', () => {
+  const sqls = (log: { sql: string; params: unknown[] }[]) =>
+    log.map((l) => (l.sql.includes('app.locks') ? `${l.sql.split(' ').slice(0, 2).join(' ')} ${l.params[0]}` : l.sql.trim().split(/\s+/).slice(0, 4).join(' ')));
+
+  it('指示: 数える前に、スレッド、本人、今月の行に書き込む', async () => {
+    const { call, log } = setup((sql, params) => (sql.startsWith('INSERT INTO app.runs') ? [{ id: params[0], status: 'queued', created_at: NOW }] : base(sql, params)));
+    expect((await call('POST', `/threads/${THREAD}/runs`, owner, { instruction: 'x' })).status).toBe(202);
+    const order = sqls(log);
+    const firstCount = order.findIndex((s) => s.startsWith('SELECT count(*)::int'));
+    expect(order.slice(1, firstCount)).toEqual([
+      'UPDATE app.threads SET version',
+      'UPDATE app.locks user:owner',
+      // 2026-12-06 03:00 UTC は、日本時間の 12 月
+      'UPDATE app.locks month:2026-12',
+    ]);
+    expect(log[1]!.sql).toContain('version = version + 1, last_run_at = $2');
+  });
+
+  it('スレッドの作成: 数える前に、本人の行に書き込む', async () => {
+    const { call, log } = setup((sql, params) => (sql.startsWith('INSERT INTO app.threads') ? [{ id: params[0], owner_sub: 'owner', owner_name: 'Owner', title: 'a', created_at: NOW, last_run_at: null }] : base(sql, params)));
+    expect((await call('POST', '/threads', owner, { title: 'a' })).status).toBe(200);
+    expect(sqls(log).slice(0, 2)).toEqual(['UPDATE app.locks user:owner', 'SELECT count(*)::int AS n']);
+  });
+
+  it('ファイルと共有の追加: スレッドの行に実際に書き込む(FOR UPDATE には頼らない)', async () => {
+    const { call, log } = setup(base);
+    await call('POST', `/threads/${THREAD}/files`, owner, { name: 'a.png', contentType: 'image/png', sizeBytes: 10 });
+    await call('POST', `/threads/${THREAD}/members`, owner, { sub: 'friend' });
+    expect(log.filter((l) => l.sql.startsWith('UPDATE app.threads SET version = version + 1 WHERE'))).toHaveLength(2);
+    expect(log.some((l) => l.sql.includes('FOR UPDATE'))).toBe(false);
+  });
+
+  it('ロックの行がなければ作る。並行して作られていたら(23505)、競合としてやり直す', async () => {
+    let inserts = 0;
+    const { call, log } = setup((sql, params) => {
+      if (sql.startsWith('UPDATE app.locks')) return [];
+      if (sql.startsWith('INSERT INTO app.locks') && ++inserts === 1) {
+        throw Object.assign(new Error('duplicate key'), { code: '23505', severity: 'ERROR' });
+      }
+      if (sql.startsWith('INSERT INTO app.threads')) return [{ id: params[0], owner_sub: 'owner', owner_name: 'Owner', title: 'a', created_at: NOW, last_run_at: null }];
+      return base(sql, params);
+    });
+    expect((await call('POST', '/threads', owner, { title: 'a' })).status).toBe(200);
+    const lockInserts = log.filter((l) => l.sql.startsWith('INSERT INTO app.locks'));
+    expect(lockInserts.map((l) => l.params)).toEqual([['user:owner'], ['user:owner']]);
+    expect(log.filter((l) => l.sql.startsWith('INSERT INTO app.threads'))).toHaveLength(1);
+  });
+});
+
+describe('止まったままの実行', () => {
+  it('スレッドを開いたときに、失敗として閉じる', async () => {
+    let closed = false;
+    const { call, log } = setup((sql, params) => {
+      if (sql.startsWith('SELECT * FROM app.runs')) {
+        return [{ id: 'r1', status: closed ? 'failed' : 'running', error: closed ? 'e' : null, created_at: new Date(NOW.getTime() - 3_600_000), started_at: new Date(NOW.getTime() - 11 * 60_000) }];
+      }
+      if (sql.startsWith('UPDATE app.runs')) {
+        closed = true;
+        return [{}];
+      }
+      return base(sql, params);
+    });
+    const res = await call('GET', `/threads/${THREAD}`, member);
+    expect((await res.json()).runs[0]).toMatchObject({ status: 'failed', error: 'e' });
+    const updates = log.filter((l) => l.sql.startsWith('UPDATE app.runs'));
+    expect(updates.length).toBeGreaterThan(0);
+    expect(updates.every((l) => l.params[3] === THREAD)).toBe(true);
+  });
+
+  it('動いている実行には、書き込まない', async () => {
+    const { call, log } = setup((sql, params) => {
+      if (sql.startsWith('SELECT * FROM app.runs')) {
+        return [
+          { id: 'r1', status: 'running', created_at: NOW, started_at: new Date(NOW.getTime() - 60_000) },
+          { id: 'r2', status: 'queued', created_at: new Date(NOW.getTime() - 60 * 60_000), started_at: null },
+        ];
+      }
+      return base(sql, params);
+    });
+    expect((await call('GET', `/threads/${THREAD}`, owner)).status).toBe(200);
+    expect(log.some((l) => l.sql.startsWith('UPDATE'))).toBe(false);
+  });
+});
+
+describe('アップロードの完了', () => {
+  it('大きさと ETag を控える', async () => {
+    const { call, log } = setup((sql, params) => {
+      if (sql.startsWith('SELECT * FROM app.files WHERE id')) return [{ id: THREAD, s3_key: 'k', status: 'pending', created_at: NOW }];
+      if (sql.startsWith('UPDATE app.files')) return [{ id: THREAD, status: 'ready', size_bytes: '123', created_at: NOW }];
+      return base(sql, params);
+    });
+    const res = await call('POST', `/threads/${THREAD}/files/${THREAD}/complete`, member);
+    expect((await res.json()).file).toMatchObject({ status: 'ready', sizeBytes: 123 });
+    const update = log.find((l) => l.sql.startsWith('UPDATE app.files'));
+    expect(update?.sql).toContain('etag = $4');
+    expect(update?.params).toEqual([THREAD, THREAD, 123, '"abc"']);
   });
 });
 

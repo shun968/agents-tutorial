@@ -1,7 +1,7 @@
 // API が返すエラー。{ error, message } の形で返す
 export class HttpError extends Error {
   constructor(
-    readonly status: 400 | 403 | 404 | 409 | 429 | 500,
+    readonly status: 400 | 401 | 403 | 404 | 409 | 429 | 500,
     readonly code: string,
     message: string,
   ) {

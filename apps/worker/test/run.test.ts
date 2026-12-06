@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { parseAgentResponse, invokeAgent } from '../src/agent';
+import { parseAgentResponse, invokeAgent, stopSession } from '../src/agent';
 import type { Db } from '../src/db';
 import { processRun, type RunDeps } from '../src/run';
 
@@ -20,6 +20,8 @@ function setup(handler: Handler, outcome: any = { result: 'ok' }) {
   const deps: RunDeps = {
     db,
     invoke: vi.fn(async () => outcome),
+    stopSession: vi.fn(async () => {}),
+    headFile: vi.fn(async () => ({ size: 123, etag: '"e1"' })),
     deleteMemory: vi.fn(async () => {}),
     now: () => NOW,
   };
@@ -30,7 +32,7 @@ const queued: Handler = (sql) => {
   if (sql.startsWith('SELECT r.id')) return [{ id: RUN, instruction: '確認して', status: 'queued' }];
   if (sql.startsWith('UPDATE')) return [{}];
   if (sql.startsWith('SELECT id, name')) {
-    return [{ id: 'f1', name: 'a.pdf', content_type: 'application/pdf', size_bytes: '123', s3_key: `threads/${THREAD}/f1` }];
+    return [{ id: 'f1', name: 'a.pdf', content_type: 'application/pdf', size_bytes: '123', s3_key: `threads/${THREAD}/f1`, etag: '"e1"' }];
   }
   return undefined;
 };
@@ -47,6 +49,74 @@ describe('processRun', () => {
     });
     expect(log.find((l) => l.sql.startsWith('SELECT id, name'))?.sql).toContain("status = 'ready'");
     expect(log.at(-1)?.params).toEqual([RUN, 'succeeded', 'ok', null, NOW]);
+    expect(deps.headFile).toHaveBeenCalledWith(`threads/${THREAD}/f1`);
+    expect(deps.stopSession).toHaveBeenCalledWith(RUN);
+  });
+
+  it('running にするのは、エージェントを呼ぶ直前。その前の失敗では、実行は queued のまま', async () => {
+    const ok = setup(queued);
+    await processRun(ok.deps, { runId: RUN, threadId: THREAD });
+    expect(ok.log.map((l) => l.sql.split(' ').slice(0, 2).join(' '))).toEqual([
+      'SELECT r.id,',
+      'SELECT id,',
+      'UPDATE app.runs', // running
+      'UPDATE app.runs', // 結果
+    ]);
+
+    // ファイルの一覧で失敗
+    const dbFail = setup((sql, params) => {
+      if (sql.startsWith('SELECT id, name')) throw new Error('transient');
+      return queued(sql, params);
+    });
+    await expect(processRun(dbFail.deps, { runId: RUN, threadId: THREAD })).rejects.toThrow('transient');
+    expect(dbFail.log.some((l) => l.sql.startsWith('UPDATE'))).toBe(false);
+    expect(dbFail.deps.invoke).not.toHaveBeenCalled();
+
+    // S3 の確認で失敗
+    const s3Fail = setup(queued);
+    s3Fail.deps.headFile = vi.fn(async () => {
+      throw new Error('s3 down');
+    });
+    await expect(processRun(s3Fail.deps, { runId: RUN, threadId: THREAD })).rejects.toThrow('s3 down');
+    expect(s3Fail.log.some((l) => l.sql.startsWith('UPDATE'))).toBe(false);
+  });
+
+  it('ファイルが置き換えられていたら(ETag か大きさが違う、ない)、エージェントを呼ばずに失敗にする', async () => {
+    for (const head of [{ size: 123, etag: '"other"' }, { size: 999, etag: '"e1"' }, null]) {
+      const { deps, log } = setup(queued);
+      deps.headFile = vi.fn(async () => head);
+      expect(await processRun(deps, { runId: RUN, threadId: THREAD })).toBe('file_changed');
+      expect(deps.invoke).not.toHaveBeenCalled();
+      expect(log.at(-1)?.sql).toContain("status = 'failed'");
+      expect(log.at(-1)?.params[1]).toContain('a.pdf');
+    }
+  });
+
+  it('ETag を控えていないファイルは、確かめられないので失敗にする', async () => {
+    const { deps } = setup((sql, params) =>
+      sql.startsWith('SELECT id, name') ? [{ id: 'f1', name: 'a.pdf', size_bytes: '123', s3_key: 'k', etag: null }] : queued(sql, params));
+    expect(await processRun(deps, { runId: RUN, threadId: THREAD })).toBe('file_changed');
+  });
+
+  it('セッションを止められなくても、結果は保存する', async () => {
+    const { deps, log } = setup(queued);
+    deps.stopSession = vi.fn(async () => {
+      throw new Error('denied');
+    });
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    expect(await processRun(deps, { runId: RUN, threadId: THREAD })).toBe('succeeded');
+    expect(log.at(-1)?.params[1]).toBe('succeeded');
+  });
+
+  it('先に失敗として閉じられていた実行では、記憶を消さない', async () => {
+    let updates = 0;
+    const { deps } = setup((sql, params) => {
+      if (sql.startsWith('UPDATE')) return ++updates === 1 ? [{}] : [];
+      if (sql.startsWith('SELECT 1 FROM app.threads')) return [{}];
+      return queued(sql, params);
+    });
+    expect(await processRun(deps, { runId: RUN, threadId: THREAD })).toBe('superseded');
+    expect(deps.deleteMemory).not.toHaveBeenCalled();
   });
 
   it('エージェントの失敗は記録して、投げない', async () => {
@@ -119,14 +189,14 @@ describe('parseAgentResponse', () => {
 describe('invokeAgent', () => {
   const request = { thread_id: THREAD, run_id: RUN, instruction: 'x', files: [] };
 
-  it('スレッドの ID をセッションにして呼び、応答を読む', async () => {
+  it('実行の ID をセッションにして呼び、応答を読む', async () => {
     const client = {
       send: vi.fn(async (_cmd: any, _opts?: any) => ({ response: { transformToString: async () => '{"result":"ok"}' } })),
     };
     expect(await invokeAgent(client, 'arn:runtime', request, 1000)).toEqual({ result: 'ok' });
     const input = client.send.mock.calls[0]![0].input;
     expect(input.agentRuntimeArn).toBe('arn:runtime');
-    expect(input.runtimeSessionId).toBe(THREAD);
+    expect(input.runtimeSessionId).toBe(RUN);
     expect(JSON.parse(new TextDecoder().decode(input.payload))).toEqual(request);
   });
 
@@ -151,5 +221,15 @@ describe('invokeAgent', () => {
     };
     const outcome = await invokeAgent(client, 'arn:runtime', request, 1000);
     expect(outcome).toEqual({ error: 'エージェントを呼び出せませんでした(AccessDeniedException)。' });
+  });
+});
+
+describe('stopSession', () => {
+  it('実行の ID のセッションを止める', async () => {
+    const client = { send: vi.fn(async (_cmd: any, _opts?: any) => ({})) };
+    await stopSession(client, 'arn:runtime', RUN);
+    const cmd = client.send.mock.calls[0]![0];
+    expect(cmd.constructor.name).toBe('StopRuntimeSessionCommand');
+    expect(cmd.input).toEqual({ agentRuntimeArn: 'arn:runtime', runtimeSessionId: RUN });
   });
 });

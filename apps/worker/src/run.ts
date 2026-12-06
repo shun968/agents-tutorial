@@ -5,6 +5,10 @@ import { isUuid, type Db } from './db';
 export interface RunDeps {
   db: Db;
   invoke(request: AgentRequest): Promise<AgentOutcome>;
+  // 実行のセッションを止める(成功しても、時間切れでも呼ぶ)
+  stopSession(runId: string): Promise<void>;
+  // S3 のオブジェクトの大きさと ETag。なければ null
+  headFile(s3Key: string): Promise<{ size: number; etag: string } | null>;
   // 実行中にスレッドが消されたとき、エージェントが書いた記憶を消す
   deleteMemory(threadId: string): Promise<void>;
   now?: () => Date;
@@ -16,9 +20,17 @@ const MAX_ERROR_CHARS = 2_000;
 
 const cut = (text: string, max: number) => (text.length > max ? `${text.slice(0, max)}…(以下略)` : text);
 
-export type RunOutcome = 'dropped' | 'interrupted' | 'succeeded' | 'failed' | 'thread_deleted';
+export type RunOutcome =
+  | 'dropped'
+  | 'interrupted'
+  | 'file_changed'
+  | 'succeeded'
+  | 'failed'
+  | 'superseded'
+  | 'thread_deleted';
 
-// エージェントを呼ぶ前の失敗(DSQL に届かない、など)だけを投げる。SQS がやり直す。
+// エージェントを呼ぶ前の失敗(DSQL や S3 に届かない、など)だけを投げる。SQS がやり直す。
+// そのために、実行を running にするのは、エージェントを呼ぶ直前の最後の文にする。
 // エージェントを呼んだあとは、失敗も時間切れも記録して、普通に終わる(二重に課金されないように)
 export async function processRun(deps: RunDeps, message: { runId?: unknown; threadId?: unknown }): Promise<RunOutcome> {
   const { db } = deps;
@@ -43,50 +55,80 @@ export async function processRun(deps: RunDeps, message: { runId?: unknown; thre
       `UPDATE app.runs SET status = 'failed', error = $2, finished_at = $3 WHERE id = $1 AND status = 'running'`,
       [runId, '実行が途中で止まりました。', now()],
     );
+    await deps.stopSession(runId).catch((err) => console.error('セッションを止められなかった', err));
     return 'interrupted';
   }
   if (run.status !== 'queued') return 'dropped';
 
+  // アップロードが済んだファイルだけを渡す
+  const files = await db.query(
+    `SELECT id, name, content_type, size_bytes, s3_key, etag FROM app.files
+      WHERE thread_id = $1 AND status = 'ready' ORDER BY created_at, id`,
+    [threadId],
+  );
+
+  // アップロードの完了のあとに、中身が置き換えられていないかを確かめる
+  // (署名付きの POST は、5 分の間もう一度使える)
+  for (const f of files.rows) {
+    const head = await deps.headFile(f.s3_key);
+    if (!head || !f.etag || head.etag !== f.etag || head.size !== Number(f.size_bytes)) {
+      await db.query(
+        `UPDATE app.runs SET status = 'failed', error = $2, finished_at = $3 WHERE id = $1 AND status = 'queued'`,
+        [
+          runId,
+          `添付ファイル「${f.name}」が、アップロードのあとに変更されたか、なくなっています。新しいスレッドで、ファイルを添付し直してください。`,
+          now(),
+        ],
+      );
+      return 'file_changed';
+    }
+  }
+
+  // エージェントを呼ぶ前の、最後の文
   const started = await db.query(
     `UPDATE app.runs SET status = 'running', started_at = $2 WHERE id = $1 AND status = 'queued'`,
     [runId, now()],
   );
   if (started.rowCount === 0) return 'dropped';
 
-  // アップロードが済んだファイルだけを渡す
-  const files = await db.query(
-    `SELECT id, name, content_type, size_bytes, s3_key FROM app.files
-      WHERE thread_id = $1 AND status = 'ready' ORDER BY created_at, id`,
-    [threadId],
-  );
-
-  const outcome = await deps.invoke({
-    thread_id: threadId,
-    run_id: runId,
-    instruction: run.instruction,
-    files: files.rows.map((f) => ({
-      file_id: f.id,
-      name: f.name,
-      content_type: f.content_type,
-      size_bytes: Number(f.size_bytes),
-      s3_key: f.s3_key,
-    })),
-  });
+  let outcome: AgentOutcome;
+  try {
+    outcome = await deps.invoke({
+      thread_id: threadId,
+      run_id: runId,
+      instruction: run.instruction,
+      files: files.rows.map((f) => ({
+        file_id: f.id,
+        name: f.name,
+        content_type: f.content_type,
+        size_bytes: Number(f.size_bytes),
+        s3_key: f.s3_key,
+      })),
+    });
+  } finally {
+    // 終わっても、時間切れでも、セッションを止める。失敗は記録して無視する
+    await deps.stopSession(runId).catch((err) => console.error('セッションを止められなかった', err));
+  }
 
   // ここで DSQL に書けずに投げた場合は、SQS が渡し直し、上の running の分岐で失敗として閉じる
-  const ok = 'result' in outcome;
+  const result = 'result' in outcome ? outcome.result : null;
+  const error = 'error' in outcome ? outcome.error : null;
+  const ok = result !== null;
   const saved = await db.query(
     `UPDATE app.runs SET status = $2, result = $3, error = $4, finished_at = $5
       WHERE id = $1 AND status = 'running'`,
     [
       runId,
       ok ? 'succeeded' : 'failed',
-      ok ? cut(outcome.result, MAX_RESULT_CHARS) : null,
-      ok ? null : cut(outcome.error, MAX_ERROR_CHARS),
+      result !== null ? cut(result, MAX_RESULT_CHARS) : null,
+      result !== null ? null : cut(error ?? 'エージェントの応答を読めませんでした。', MAX_ERROR_CHARS),
       now(),
     ],
   );
   if (saved.rowCount === 0) {
+    const thread = await db.query('SELECT 1 FROM app.threads WHERE id = $1', [threadId]);
+    // 止まったままの実行として、先に失敗にされていた
+    if (thread.rows.length > 0) return 'superseded';
     // 実行中にスレッドが消された。エージェントが、消したあとに記憶を書いているかもしれない
     await deps.deleteMemory(threadId).catch((err) => console.error(err));
     return 'thread_deleted';

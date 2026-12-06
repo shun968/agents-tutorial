@@ -12,7 +12,9 @@ CREATE TABLE IF NOT EXISTS app.threads (
   owner_name  text        NOT NULL,
   title       text        NOT NULL,
   created_at  timestamptz NOT NULL DEFAULT now(),
-  last_run_at timestamptz
+  last_run_at timestamptz,
+  -- スレッドごとの上限と削除を、並行する呼び出しと競合させるために、API が書き込みのたびに増やす
+  version     bigint      NOT NULL DEFAULT 0
 );
 
 -- 所有者は、ここには入れない(threads.owner_sub で持つ)
@@ -35,7 +37,9 @@ CREATE TABLE IF NOT EXISTS app.files (
   s3_key       text        NOT NULL,
   status       text        NOT NULL CHECK (status IN ('pending', 'ready')),
   uploaded_by  text        NOT NULL,
-  created_at   timestamptz NOT NULL DEFAULT now()
+  created_at   timestamptz NOT NULL DEFAULT now(),
+  -- アップロードの完了のときの S3 の ETag。ワーカーが実行の前に、置き換えられていないかを確かめる
+  etag         text
 );
 
 CREATE TABLE IF NOT EXISTS app.runs (
@@ -58,6 +62,15 @@ CREATE TABLE IF NOT EXISTS app.usage_runs (
   run_id     uuid        PRIMARY KEY,
   user_sub   text        NOT NULL,
   created_at timestamptz NOT NULL DEFAULT now()
+);
+
+-- 上限の判定を、並行する呼び出しと競合させるための行。
+-- DSQL が見つけるのは、同じ行への書き込みどうしの競合だけなので、数える前にここに書き込む。
+-- キーは user:{sub}(利用者ごとの上限)と month:{YYYY-MM}(月の上限。日本時間)。
+-- 古い month: の行は、ワーカーの日次の掃除が消す
+CREATE TABLE IF NOT EXISTS app.locks (
+  key     text   PRIMARY KEY,
+  version bigint NOT NULL
 );
 
 -- 索引は非同期で作られる。文はすぐに job_id を返す。状態は sys.jobs で見る

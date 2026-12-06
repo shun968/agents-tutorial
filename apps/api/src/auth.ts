@@ -13,7 +13,11 @@ export interface Identity {
 // (HTTP API は、配列のクレームを文字列にする)。ない場合は、グループなし
 export function parseGroups(claim: unknown): string[] {
   if (Array.isArray(claim)) {
-    return claim.filter((g): g is string => typeof g === 'string' && g !== '');
+    // 数字だけのグループ名が、数値で届いても落とさない
+    return claim
+      .filter((g) => typeof g === 'string' || typeof g === 'number')
+      .map(String)
+      .filter((g) => g !== '');
   }
   if (typeof claim !== 'string') return [];
   const text = claim.trim();
@@ -21,7 +25,8 @@ export function parseGroups(claim: unknown): string[] {
   if (text.startsWith('[') && text.endsWith(']')) {
     try {
       const parsed: unknown = JSON.parse(text);
-      if (Array.isArray(parsed)) return parseGroups(parsed);
+      // 文字列だけの配列のときだけ、JSON として読む。"[123]" は JSON では数値になるので、下で読む
+      if (Array.isArray(parsed) && parsed.every((g) => typeof g === 'string')) return parseGroups(parsed);
     } catch {
       // JSON ではない。下で "[a b]" の形として読む
     }
@@ -36,6 +41,11 @@ function splitGroups(text: string): string[] {
     .split(/[\s,]+/)
     .map((g) => g.replace(/^["']|["']$/g, ''))
     .filter((g) => g !== '');
+}
+
+// ID トークンだけを受け付ける。アクセストークンも、API Gateway の検証(発行元と対象)を通りうる
+export function isIdToken(claims: unknown): boolean {
+  return typeof claims === 'object' && claims !== null && (claims as Record<string, unknown>).token_use === 'id';
 }
 
 // API Gateway が検証した ID トークンのクレームから、利用者を作る
