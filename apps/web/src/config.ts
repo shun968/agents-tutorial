@@ -23,6 +23,7 @@ export function parseConfig(raw: unknown): AppConfig {
     if (typeof v !== 'string' || v === '') throw new AppError(`config.json に ${k} がありません。`);
     out[k] = v;
   }
+  // apiUrl は、同じオリジンの相対パス("/api")。末尾の / は取る
   out.apiUrl = out.apiUrl.replace(/\/+$/, '');
   out.cognitoDomain = out.cognitoDomain.replace(/\/+$/, '');
   return out;
@@ -32,7 +33,7 @@ export async function loadConfig(): Promise<AppConfig> {
   if (MOCK) {
     return {
       region: 'mock',
-      apiUrl: 'http://mock.invalid',
+      apiUrl: '/api',
       cognitoDomain: 'http://mock.invalid',
       userPoolId: 'mock',
       clientId: 'mock',
