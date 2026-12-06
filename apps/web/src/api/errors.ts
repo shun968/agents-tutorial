@@ -45,7 +45,11 @@ export function toNetworkError(e: unknown): unknown {
   return e;
 }
 
+// 今月の費用の上限で、新しい指示を止めているときの文。エラーと、画面の上の案内の両方で使う
+export const MONTHLY_COST_STOPPED_MESSAGE = '今月の費用の上限に達したため、新しい指示を受け付けていません。来月になると再開します。';
+
 const CODE_MESSAGES: Record<string, string> = {
+  limit_monthly_cost: MONTHLY_COST_STOPPED_MESSAGE,
   not_invited: 'まだ招待されていません。管理者がグループに追加したあと、ログインし直してください。',
   limit_daily_runs: '1日に送れる指示の上限に達しました。明日もう一度お試しください。',
   limit_monthly_runs: '今月の全体の実行回数が上限に達しました。来月までお待ちください。',

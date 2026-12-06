@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { detectContentType, MAX_FILE_BYTES, validateFile } from './limits';
+import { detectContentType, isCostStopped, MAX_FILE_BYTES, validateFile } from './limits';
 
 describe('ファイルの確認', () => {
   it('PDF と PNG だけを受け付ける', () => {
@@ -15,5 +15,15 @@ describe('ファイルの確認', () => {
     expect(validateFile({ ...ok, size: MAX_FILE_BYTES + 1 }, 0)).toContain('10 MB');
     expect(validateFile({ ...ok, size: 0 }, 0)).toContain('空');
     expect(validateFile(ok, 5)).toContain('5 個');
+  });
+});
+
+describe('費用の上限', () => {
+  const usage = { runsToday: 0, dailyLimit: 10, threads: 0, threadLimit: 20 };
+
+  it('項目がない応答(古い API)は、止まっていない扱いにする', () => {
+    expect(isCostStopped({ usage })).toBe(false);
+    expect(isCostStopped({ usage: { ...usage, monthlyCostStopped: false } })).toBe(false);
+    expect(isCostStopped({ usage: { ...usage, monthlyCostStopped: true } })).toBe(true);
   });
 });

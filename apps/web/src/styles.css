@@ -288,6 +288,15 @@ input[type='file'] {
   background: color-mix(in srgb, var(--danger) 8%, transparent);
 }
 
+.banner {
+  color: var(--text);
+  border: 1px solid var(--warn);
+  border-left-width: 4px;
+  border-radius: var(--radius);
+  padding: 0.6rem 0.8rem;
+  background: color-mix(in srgb, var(--warn) 12%, transparent);
+}
+
 .badge {
   display: inline-block;
   border: 1px solid var(--accent);
