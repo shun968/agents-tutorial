@@ -1,0 +1,57 @@
+import { MOCK } from './env';
+
+// 起動時に /config.json から読む設定。Terraform が S3 に置く。秘密の値は入っていない
+export type AppConfig = {
+  region: string;
+  apiUrl: string;
+  cognitoDomain: string;
+  userPoolId: string;
+  clientId: string;
+  redirectUri: string;
+  logoutUri: string;
+};
+
+const KEYS = ['region', 'apiUrl', 'cognitoDomain', 'userPoolId', 'clientId', 'redirectUri', 'logoutUri'] as const;
+
+export function parseConfig(raw: unknown): AppConfig {
+  if (typeof raw !== 'object' || raw === null) throw new Error('config.json の形が正しくありません。');
+  const r = raw as Record<string, unknown>;
+  const out = {} as Record<(typeof KEYS)[number], string>;
+  for (const k of KEYS) {
+    const v = r[k];
+    if (typeof v !== 'string' || v === '') throw new Error(`config.json に ${k} がありません。`);
+    out[k] = v;
+  }
+  out.apiUrl = out.apiUrl.replace(/\/+$/, '');
+  out.cognitoDomain = out.cognitoDomain.replace(/\/+$/, '');
+  return out;
+}
+
+export async function loadConfig(): Promise<AppConfig> {
+  if (MOCK) {
+    return {
+      region: 'mock',
+      apiUrl: 'http://mock.invalid',
+      cognitoDomain: 'http://mock.invalid',
+      userPoolId: 'mock',
+      clientId: 'mock',
+      redirectUri: `${window.location.origin}/callback`,
+      logoutUri: window.location.origin,
+    };
+  }
+  let raw: unknown;
+  try {
+    const res = await fetch('/config.json', { cache: 'no-store' });
+    if (!res.ok) throw new Error(String(res.status));
+    raw = await res.json();
+  } catch {
+    throw new Error('設定(/config.json)を読み込めませんでした。');
+  }
+  const config = parseConfig(raw);
+  if (import.meta.env.DEV) {
+    // 手元では、配備先の config.json をそのまま使えるように、戻り先だけを手元のオリジンにする
+    config.redirectUri = `${window.location.origin}/callback`;
+    config.logoutUri = window.location.origin;
+  }
+  return config;
+}
