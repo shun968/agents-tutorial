@@ -22,7 +22,7 @@ psql -f ../apps/db/roles.sql \
 ```
 
 - DSQL は、1つのトランザクションに DDL を1文しか入れられない。`psql` の既定(自動コミット)のまま流す。`--single-transaction` は付けない
-- `schema.sql` は何度流してもよい。ただし、`CREATE TABLE IF NOT EXISTS` は、すでにあるテーブルに列を足さない。`threads.version`、`files.etag`、`locks` を足す前の版を流してある場合は、データがないうちに `DROP TABLE app.threads;` と `DROP TABLE app.files;` を流してから、もう一度流す(`roles.sql` も流し直す)。`roles.sql` は、2回目には `CREATE ROLE` と `AWS IAM GRANT` が「すでにある」で失敗するが、残りの `GRANT` は通る(そのため `ON_ERROR_STOP` を付けていない)
+- `schema.sql` は何度流してもよい。ただし、`CREATE TABLE IF NOT EXISTS` は、すでにあるテーブルに列を足さない。`threads.version`、`files.etag`、`locks` を足す前の版を流してある場合は、データがないうちに `DROP TABLE app.threads;` と `DROP TABLE app.files;` を流してから、もう一度流す(`roles.sql` も流し直す)。`usage_runs` の `input_tokens` と `output_tokens` を足す前の版を流してある場合は、`ALTER TABLE app.usage_runs ADD COLUMN input_tokens bigint;` と `ALTER TABLE app.usage_runs ADD COLUMN output_tokens bigint;` を1文ずつ流す(DSQL でこの文が通ることは、確かめていない。データがなければ、`DROP TABLE app.usage_runs;` のあとに流し直してもよい)。`roles.sql` は、2回目には `CREATE ROLE` と `AWS IAM GRANT` が「すでにある」で失敗するが、残りの `GRANT` は通る(そのため `ON_ERROR_STOP` を付けていない)
 - 索引は非同期で作られる。状態は `SELECT * FROM sys.jobs;` で見る
 - ロールの対応付けは `SELECT * FROM sys.iam_pg_role_mappings;` で見る
 
@@ -33,7 +33,8 @@ psql -f ../apps/db/roles.sql \
 - `files.s3_key` は `threads/{thread_id}/{file_id}`。画面からのアップロードは `uploads/{thread_id}/{file_id}` に置かれ、完了のときに API がコピーする
 - `files.etag` は、コピーした先の ETag。ワーカーが実行の前に、いまのファイルと合っているかを確かめる
 - 行レベルセキュリティはない。「誰がどのスレッドを見てよいか」は、API の Lambda が判定する。データベースでは、ロールごとに触れるテーブルを絞るだけ
-- `api` は `usage_runs` を消せない。`worker` は、行を足せない(実行の状態の更新と、掃除の削除だけ)
+- `usage_runs.input_tokens` と `output_tokens` は、実行が終わったときにワーカーが書く。API が、月の費用の見積もりに使う。NULL の行は、1回あたりの見込みの額で数える
+- `api` は `usage_runs` を消せず、書き換えられない。`worker` は、行を足せない(実行の状態とトークン数の更新と、掃除の削除だけ)
 - 外部キーは使っていない。スレッドの削除は、アプリが子の行から順に消す
 
 ## 確かめたこと、確かめていないこと

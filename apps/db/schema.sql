@@ -62,7 +62,11 @@ CREATE TABLE IF NOT EXISTS app.runs (
 CREATE TABLE IF NOT EXISTS app.usage_runs (
   run_id     uuid        PRIMARY KEY,
   user_sub   text        NOT NULL,
-  created_at timestamptz NOT NULL DEFAULT now()
+  created_at timestamptz NOT NULL DEFAULT now(),
+  -- 実行が終わったときに、ワーカーが書く(エージェントが報告した場合)。月の費用の見積もりに使う。
+  -- NULL の行は、1回あたりの見込みの額で数える
+  input_tokens  bigint,
+  output_tokens bigint
 );
 
 -- 上限の判定を、並行する呼び出しと競合させるための行。

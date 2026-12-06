@@ -111,6 +111,19 @@ export async function processRun(deps: RunDeps, message: { runId?: unknown; thre
     await deps.stopSession(runId).catch((err) => console.error('セッションを止められなかった', err));
   }
 
+  // エージェントが報告したトークン数を、利用量の行に書く(成功でも失敗でも)。月の費用の見積もりに使う。
+  // 書けなくても、実行は失敗にしない(db.query が競合をやり直したあとの失敗)。
+  // 書けなかった行は、見積もりでは1回あたりの見込みの額で数えられる
+  if (outcome.usage) {
+    await db
+      .query('UPDATE app.usage_runs SET input_tokens = $2, output_tokens = $3 WHERE run_id = $1', [
+        runId,
+        outcome.usage.inputTokens,
+        outcome.usage.outputTokens,
+      ])
+      .catch((err) => console.error('トークン数を記録できなかった', runId, err));
+  }
+
   // ここで DSQL に書けずに投げた場合は、SQS が渡し直し、上の running の分岐で失敗として閉じる
   const result = 'result' in outcome ? outcome.result : null;
   const error = 'error' in outcome ? outcome.error : null;

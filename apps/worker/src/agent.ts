@@ -16,7 +16,29 @@ export interface AgentRequest {
   }[];
 }
 
-export type AgentOutcome = { result: string } | { error: string };
+export interface TokenUsage {
+  inputTokens: number;
+  outputTokens: number;
+}
+
+// usage は、エージェントが報告したトークン数(成功でも失敗でも、分かっていれば付く)
+export type AgentOutcome = ({ result: string } | { error: string }) & { usage?: TokenUsage };
+
+// 1回の実行では、ありえない大きさ。これを超える値は、ここで頭打ちにする
+export const MAX_TOKENS_PER_RUN = 100_000_000;
+
+// {"input_tokens": 整数, "output_tokens": 整数}(どちらも 0 以上)だけを受け付ける。
+// 形が違えば undefined(記録しない。費用の見積もりでは、見込みの額で数えられる)
+export function parseUsage(value: unknown): TokenUsage | undefined {
+  if (typeof value !== 'object' || value === null) return undefined;
+  const u = value as { input_tokens?: unknown; output_tokens?: unknown };
+  const ok = (n: unknown): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0;
+  if (!ok(u.input_tokens) || !ok(u.output_tokens)) return undefined;
+  return {
+    inputTokens: Math.min(u.input_tokens, MAX_TOKENS_PER_RUN),
+    outputTokens: Math.min(u.output_tokens, MAX_TOKENS_PER_RUN),
+  };
+}
 
 // エージェントの応答({"result": ...} か {"error": ...})を読む
 export function parseAgentResponse(body: string): AgentOutcome {
@@ -41,9 +63,11 @@ export function parseAgentResponse(body: string): AgentOutcome {
     }
   }
   if (typeof parsed === 'object' && parsed !== null) {
-    const p = parsed as { result?: unknown; error?: unknown };
-    if (typeof p.error === 'string' && p.error !== '') return { error: p.error };
-    if (typeof p.result === 'string') return { result: p.result };
+    const p = parsed as { result?: unknown; error?: unknown; usage?: unknown };
+    const usage = parseUsage(p.usage);
+    const withUsage = usage ? { usage } : {};
+    if (typeof p.error === 'string' && p.error !== '') return { error: p.error, ...withUsage };
+    if (typeof p.result === 'string') return { result: p.result, ...withUsage };
   }
   return { error: 'エージェントの応答を読めませんでした。' };
 }
