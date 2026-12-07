@@ -69,7 +69,7 @@ AWS 上に構築する、LLM を使った小さなサービスの要件をまと
 | バックエンド | 必要なときだけ Lambda を呼ぶ。常時起動のものは置かない |
 | エージェント本体 | Python。AgentCore Runtime に置く |
 | 費用 | 月に数百円までを目安にする。固定費のかかるものは原則使わない |
-| Runtime の受信認証 | IAM(SigV4)。ワーカーの Lambda が呼ぶ。Identity は、Gateway 側の認証で使う |
+| Runtime の受信認証 | IAM(SigV4)。ワーカーの Lambda が呼ぶ。Identity は、Gateway 側の認証で使う予定だったが、実装では Gateway も IAM(SigV4)の認証にして、Identity は使っていない。JWT にするには、トークンの発行元とシークレットの保管が要り、固定費が出るため(`infra/agent.tf`) |
 | Terraform の実行 | `plan` と `apply` は、ホストで人が行う。開発用コンテナの中では、`fmt` と `validate` までを行う。state と AWS の認証情報は、コンテナに渡さない |
 
 ### ディレクトリ構成
@@ -102,7 +102,7 @@ AWS 上に構築する、LLM を使った小さなサービスの要件をまと
 
 ## 構成(案)
 
-合意していない。決定した要件をもとに置いた案である。draw.io の図は [file-checker-architecture.drawio](file-checker-architecture.drawio) にある。
+合意していない。決定した要件をもとに置いた案である。draw.io の図は [file-checker-architecture.drawio](file-checker-architecture.drawio) にある。AgentCore Runtime の中の階層と、実行環境の分かれ方(エージェントは実行ごとのマイクロ VM、ワーカーとツールは関数ごとの Lambda の実行環境で動き、持つ権限が違うこと)は [agentcore-runtime-layers.drawio](agentcore-runtime-layers.drawio) にある。
 
 ```mermaid
 flowchart TB
@@ -111,22 +111,15 @@ flowchart TB
 
   subgraph aws["AWS(東京)"]
     cf["CloudFront + WAF + S3<br/>React の画面と、API の入口。流量を制限"]
-    cognito["Cognito<br/>Google ログイン。許可用のグループで招待を管理"]
-    hono["Lambda(Hono、関数 URL)<br/>JWT の検証、グループの確認、ジョブの受け付け、上限の判定、結果の取得"]
-    s3[("S3<br/>添付ファイル。30 日で削除")]
-    dsql[("Aurora DSQL<br/>ジョブ、結果、利用量")]
-    queue["SQS"]
-    worker["Lambda(ワーカー)<br/>エージェントを呼び、結果を保存"]
-    subgraph ac["AgentCore"]
-      runtime["Runtime<br/>エージェント本体(Python)"]
-      memory["Memory<br/>ジョブ内の短期記憶"]
-      gateway["Gateway<br/>ツールを MCP として公開"]
-      ci["Code Interpreter<br/>LLM が書いたコードを実行"]
-      identity["Identity<br/>Runtime と Gateway の認証"]
-    end
-    tools["Lambda(自作ツール)<br/>基本情報、テキスト抽出"]
-    bedrock["Bedrock<br/>Claude Haiku"]
-    budgets["AWS Budgets<br/>しきい値でメール通知"]
+    cognito["Cognito<br/>Google ログイン。利用者のグループで招待を管理"]
+    hono["Lambda(Hono、関数 URL)<br/>JWT の検証、グループの確認、指示の受け付け、上限の判定、結果の取得"]
+    s3[("S3<br/>添付ファイルと成果物")]
+    dsql[("Aurora DSQL<br/>スレッド、実行、結果、利用量")]
+    queue["SQS(FIFO)<br/>スレッドごとに順番に実行"]
+    worker["Lambda(ワーカー)<br/>エージェントを呼び、結果を保存。毎日の掃除"]
+    agent[["エージェントの実行(AgentCore)<br/>Runtime、Bedrock、Memory、Gateway と自作ツール、Code Interpreter<br/>中の構成は別図 agentcore-runtime-layers.drawio"]]
+    budgets["AWS Budgets<br/>しきい値でメール通知。7 ドルで実行を止める"]
+    events["EventBridge<br/>毎日 3 時"]
   end
 
   user --> cf
@@ -134,19 +127,17 @@ flowchart TB
   cognito --- google
   cf -->|"API 呼び出し(/api、トークン付き)"| hono
   hono --> dsql
-  hono -->|"アップロード用の署名付き URL"| s3
+  hono -->|"署名付き URL の発行、取り込み"| s3
+  user -->|"アップロード、表示(署名付き URL)"| s3
+  hono -->|"共有の相手の一覧"| cognito
   hono --> queue
   queue --> worker
-  worker --> runtime
+  worker -->|"IAM(SigV4)"| agent
   worker --> dsql
-  runtime --> bedrock
-  runtime --> memory
-  runtime --> gateway
-  runtime --> ci
-  gateway --> tools
-  tools --> s3
-  identity -.- runtime
-  identity -.- gateway
+  agent -->|"添付ファイルを読む"| s3
+  events --> worker
+  budgets -.->|"拒否の権限を付ける"| agent
+  budgets -.-> worker
 ```
 
 置いた考え方:
@@ -214,7 +205,7 @@ flowchart TB
 - **順番に実行するしくみ。** SQS を、順序つき(FIFO)のキューにし、スレッドの ID をグループの ID にする案である。同じスレッドの指示は、前の実行が終わるまで次が渡されない。FIFO のキューの料金と、Lambda との組み合わせでの挙動は、公式ページで確認していない
 - **削除と実行の重なり。** 実行中や実行待ちの指示があるスレッドを削除したときの扱いを、実装の設計で決める。案は、待ちの指示を取り消し、実行中のものは終わってから消す、である
 - **費用の試算。** 下の試算は、1回の実行が独立している前提である。スレッドでは、過去のやりとりと複数のファイルを毎回モデルに渡すため、後半の実行ほど入力トークンが増える。試算は見直していない
-- **構成図。** 部品は変わらないが、図と凡例は「ジョブ」の言葉のままである
+- **構成図。** 図と凡例を、スレッドと実行の言葉に直した(2026-12-07)
 - **エージェントとツールの権限。** エージェントとツールは、S3 のバケット全体を読める権限を持つ。どのファイルを読むかを LLM に決めさせると、添付ファイルに仕込まれた指示で、ほかのスレッドのファイルを読まされる余地がある。ツールにはスレッドの ID だけを渡し、読むファイルはツールの側で決める。スレッドの ID は、LLM ではなくワーカーが渡す
 - **行単位の分離は、アプリのコードで行う。** DSQL に RLS がないため、「この人がこのスレッドを見てよいか」は、データベースではなく Lambda が判定する。データベースの側では、Lambda の役割ごと(API、ワーカー、ツール)にロールを分け、触れるテーブルを `GRANT` で絞るところまでができる
 - **実装で守ること。** DSQL のすべての行に、スレッドと所有者の ID を持たせる。S3 のキーを `スレッド/ファイル` の形にする。「この人がこのスレッドを見てよいか」の判定を、Lambda の中の1か所にまとめる
